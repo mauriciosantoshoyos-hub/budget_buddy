@@ -164,6 +164,8 @@ class MonthPane:
                 )
                 self._entity_ids[child] = row.entity.id
         self._sync_buttons()
+        if getattr(self.host, "proj_pane", None):
+            self.host.proj_pane.refresh()
 
     def _selected_entity_id(self) -> int | None:
         sel = self.tree.selection()

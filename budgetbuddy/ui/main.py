@@ -27,7 +27,6 @@ from budgetbuddy.importdata import validated_dump
 from budgetbuddy.model import Store
 from budgetbuddy.prefs import save_prefs
 from budgetbuddy.ui.appearance import Appearance
-from budgetbuddy.ui.charts import ChartCanvas
 from budgetbuddy.ui.dialogs import (
     Tooltip,
     confirm_import,
@@ -39,6 +38,7 @@ from budgetbuddy.ui.dialogs import (
     types_dialog,
 )
 from budgetbuddy.ui.month_tab import MonthPane
+from budgetbuddy.ui.proj_tab import ProjPane
 from budgetbuddy.undo import UndoStack
 
 
@@ -91,13 +91,9 @@ class MainWindow:
         self.notebook.add(self.proj_tab, text="Projections")
         self.notebook.add(self.settings_tab, text="Settings")
 
-        ttk.Label(self.proj_tab, text="Projections will chart checking and total debt here.").pack(anchor="w")
-        self.chart = ChartCanvas(self.proj_tab, self.appearance, height=180)
-        self.chart.pack(fill="both", expand=True, pady=8)
-        self.chart.redraw()
-
         self._build_settings()
         self.month_pane = MonthPane(self)
+        self.proj_pane = ProjPane(self)
         self._bind_keys()
         self._sync_text_buttons()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -225,7 +221,7 @@ class MainWindow:
         self.appearance.set_theme(self.theme_var.get())
         self.prefs["theme"] = self.appearance.theme
         save_prefs(self.prefs)
-        self.chart.redraw()
+        self.proj_pane.refresh()
         self.appearance.style_widget(self._settings_canvas)
 
     def _bump_text(self, delta: int) -> None:
@@ -233,7 +229,7 @@ class MainWindow:
         self.prefs["text_size"] = self.appearance.text_size
         save_prefs(self.prefs)
         self._sync_text_buttons()
-        self.chart.redraw()
+        self.proj_pane.refresh()
 
     def _reset_text(self) -> None:
         self.appearance.reset_text_size()
@@ -321,7 +317,7 @@ class MainWindow:
         self.theme_var.set(self.appearance.theme)
         self.prefs["theme"] = self.appearance.theme
         save_prefs(self.prefs)
-        self.chart.redraw()
+        self.proj_pane.refresh()
         return "break"
 
     def _fail(self, exc: BaseException) -> None:
