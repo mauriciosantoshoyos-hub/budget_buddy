@@ -110,6 +110,12 @@ class MainWindow:
         self.appearance.style_widget(canvas)
 
         ttk.Label(inner, text="Appearance is in the tab bar (Light / Dark, A− / A+).").pack(anchor="w", pady=(0, 8))
+        ttk.Label(inner, text="GnuCash book path").pack(anchor="w", pady=(8, 0))
+        self.book_var = tk.StringVar(value=self.store.settings().get("gnucash_book") or "")
+        book_row = ttk.Frame(inner)
+        book_row.pack(fill="x")
+        ttk.Entry(book_row, textvariable=self.book_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(book_row, text="Save path", command=self._save_book_path).pack(side="left", padx=6)
         ttk.Button(inner, text="Types…", command=self._open_types).pack(anchor="w", pady=4)
         ttk.Button(inner, text="Export JSON…", command=self._export_json).pack(anchor="w", pady=4)
         ttk.Button(inner, text="Import JSON…", command=self._import_json).pack(anchor="w", pady=4)
@@ -132,6 +138,12 @@ class MainWindow:
         canvas.bind("<MouseWheel>", _wheel)
         canvas.bind("<Button-4>", _wheel)
         canvas.bind("<Button-5>", _wheel)
+
+    def _save_book_path(self) -> None:
+        try:
+            self.store.update_settings(gnucash_book=self.book_var.get().strip())
+        except Exception as exc:
+            self._fail(exc)
 
     def _open_types(self) -> None:
         def saved() -> None:
