@@ -63,6 +63,7 @@ class MonthPane:
         self.btn_del.pack(side="left")
         self.btn_deact = ttk.Button(btns, text="Deactivate…", command=self.deactivate)
         self.btn_deact.pack(side="left", padx=4)
+        ttk.Button(btns, text="Run Audit", command=self.run_audit).pack(side="left", padx=8)
         ttk.Button(btns, text="Expand all", command=self.expand_all).pack(side="right")
         ttk.Button(btns, text="Collapse all", command=self.collapse_all).pack(side="right", padx=4)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._sync_buttons())
@@ -315,3 +316,32 @@ class MonthPane:
 
     def _inline_amount(self, _event=None):
         return "break"
+
+    def run_audit(self) -> None:
+        from tkinter import messagebox
+
+        from budgetbuddy.audit import run_audit
+        from budgetbuddy.errors import BookError
+        from budgetbuddy.gnucash import Book
+
+        path = self.host.store.settings().get("gnucash_book") or ""
+        book = None
+        if path:
+            try:
+                book = Book(path)
+            except BookError as exc:
+                messagebox.showerror("BudgetBuddy", str(exc), parent=self.host.root)
+                return
+        try:
+            findings = run_audit(self.host.store, self.host.selected_month, book)
+        finally:
+            if book is not None:
+                book.close()
+        if not findings:
+            messagebox.showinfo("BudgetBuddy", "No findings.", parent=self.host.root)
+            return
+        messagebox.showinfo(
+            "BudgetBuddy",
+            "\n".join(f"{f.finding_type}: {f.message}" for f in findings),
+            parent=self.host.root,
+        )
