@@ -38,6 +38,7 @@ from budgetbuddy.ui.dialogs import (
     shortcuts_text,
     types_dialog,
 )
+from budgetbuddy.ui.month_tab import MonthPane
 from budgetbuddy.undo import UndoStack
 
 
@@ -90,13 +91,13 @@ class MainWindow:
         self.notebook.add(self.proj_tab, text="Projections")
         self.notebook.add(self.settings_tab, text="Settings")
 
-        ttk.Label(self.month_tab, text="Month view will list entities here.").pack(anchor="w")
         ttk.Label(self.proj_tab, text="Projections will chart checking and total debt here.").pack(anchor="w")
         self.chart = ChartCanvas(self.proj_tab, self.appearance, height=180)
         self.chart.pack(fill="both", expand=True, pady=8)
         self.chart.redraw()
 
         self._build_settings()
+        self.month_pane = MonthPane(self)
         self._bind_keys()
         self._sync_text_buttons()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -144,7 +145,7 @@ class MainWindow:
         types_dialog(self.root, self.store, self.appearance, on_saved=self._after_types)
 
     def _after_types(self) -> None:
-        return None
+        self.month_pane.refresh()
 
     def _export_json(self) -> None:
         path = pick_export_path(self.root)
@@ -217,6 +218,8 @@ class MainWindow:
         self.selected_month = month
         self.prefs["last_viewed_month"] = month
         save_prefs(self.prefs)
+        self.month_pane._fill_months()
+        self.month_pane.refresh()
 
     def _on_theme(self) -> None:
         self.appearance.set_theme(self.theme_var.get())
@@ -255,6 +258,24 @@ class MainWindow:
         root.bind_all("<Control-0>", lambda e: self._key_reset())
         root.bind_all("<Control-t>", lambda e: self._key_theme())
         root.bind_all("<Control-T>", lambda e: self._key_theme())
+        root.bind_all("<Control-n>", lambda e: self._month_add())
+        root.bind_all("<Control-N>", lambda e: self._month_add())
+        root.bind_all("<Alt-Left>", lambda e: self._month_step(-1))
+        root.bind_all("<Alt-Right>", lambda e: self._month_step(1))
+
+    def _month_add(self):
+        if self._typing() or self._modal_open():
+            return "break"
+        if str(self.notebook.index("current")) != "0" and self.notebook.index(self.notebook.select()) != 0:
+            return "break"
+        self.month_pane.add()
+        return "break"
+
+    def _month_step(self, delta: int):
+        if self._typing() or self._modal_open():
+            return "break"
+        self.month_pane._step(delta)
+        return "break"
 
     def _typing(self) -> bool:
         return _focus_is_entry(self.root.focus_get())

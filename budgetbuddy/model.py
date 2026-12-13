@@ -586,6 +586,39 @@ class Store:
         self.conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
         self.conn.commit()
 
+    def fork_entity(self, entity_id: int, selected_month: str, fields: dict[str, Any]) -> Entity:
+        from budgetbuddy.months import month_before
+
+        existing = self.entity(entity_id)
+        if existing.kind not in ("expense", "income"):
+            raise ValidationError("Only expenses and income can fork.")
+        if existing.start_month >= selected_month:
+            return self.update_entity(entity_id, fields, selected_month=selected_month)
+        snap = self.snapshot_entity(entity_id)
+        old_end = month_before(selected_month)
+        self.conn.execute(
+            "UPDATE entities SET end_month = ? WHERE id = ?",
+            (old_end, entity_id),
+        )
+        fields = dict(fields)
+        fields["start_month"] = selected_month
+        if existing.end_month:
+            fields.setdefault("end_month", existing.end_month)
+        copy = self.add_entity(fields)
+        self.conn.execute(
+            """UPDATE amount_history SET entity_id = ?
+               WHERE entity_id = ? AND effective_month >= ? AND entity_id != ?""",
+            (copy.id, entity_id, selected_month, copy.id),
+        )
+        self.conn.execute(
+            """UPDATE month_entries SET entity_id = ?
+               WHERE entity_id = ? AND month >= ?""",
+            (copy.id, entity_id, selected_month),
+        )
+        self.conn.commit()
+        _ = snap
+        return copy
+
     def snapshot_entity(self, entity_id: int) -> dict[str, Any]:
         ent = dict(
             self.conn.execute("SELECT * FROM entities WHERE id = ?", (entity_id,)).fetchone()

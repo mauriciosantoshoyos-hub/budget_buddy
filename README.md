@@ -33,8 +33,7 @@ Guix environment (not used to run tests here): `guix shell -m manifest.scm -- py
 - JSON export/import validation (import refuses duplicate type names)
 - Light/Dark palettes meeting the spec contrast pairs
 - Main window: Month / Projections / Settings tabs, A−/A+, Light/Dark, shortcuts list, Types / JSON / Restore backup
-
-Month tab contents, projections, GnuCash, and audit are not in this commit.
+- Month tab: dropdown and ‹/›, section tree, totals (Income / Expenses / Paid / Due / Left over), Add/Edit/Delete/Deactivate, notes, Paid/Due toggle, card auto payment = charges, yearly items only in their month, forks
 
 ## Data
 
