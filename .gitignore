@@ -19,6 +19,14 @@ budget.db.bak.*
 budget.lock
 budget.log
 prefs.json
+budgetbuddy.db
+budgetbuddy.db-journal
+budgetbuddy.db-wal
+budgetbuddy.db-shm
+budgetbuddy.db.bak.*
+budgetbuddy.lock
+budgetbuddy.log
+interview.md
 
 # Personal GnuCash books & lock/log files (keep test fixtures tracked)
 *.gnucash

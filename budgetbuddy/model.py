@@ -1,0 +1,723 @@
+"""Kinds, types, entities, amount history, validation."""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass, field
+from typing import Any
+
+from budgetbuddy.errors import ValidationError
+from budgetbuddy.months import in_range, parse_month
+from budgetbuddy.money import parse_apr, parse_money, parse_pct
+
+KINDS = ("checking", "loan", "card", "expense", "income")
+ACCOUNT_KINDS = ("checking", "loan", "card")
+FREQUENCIES = ("monthly", "yearly")
+FINDING_SCOPES = {
+    "untracked_description": ("description",),
+    "untracked_book_account": ("book_account",),
+    "missing": ("entity_id", "month"),
+    "amount_drift": ("entity_id", "month"),
+    "balance_drift": ("entity_id", "month"),
+    "stale": ("entity_id", "month"),
+    "link_broken": ("entity_id", "book_account"),
+}
+
+
+def _trim_name(name: str) -> str:
+    if name is None:
+        raise ValidationError("Name cannot be blank.")
+    trimmed = str(name).strip()
+    if not trimmed:
+        raise ValidationError("Name cannot be blank.")
+    return trimmed
+
+
+def _day(value: Any, label: str) -> int:
+    try:
+        day = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{label} must be 1–31.") from exc
+    if day < 1 or day > 31:
+        raise ValidationError(f"{label} must be 1–31.")
+    return day
+
+
+def _month_num(value: Any, label: str) -> int:
+    try:
+        month = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{label} must be 1–12.") from exc
+    if month < 1 or month > 12:
+        raise ValidationError(f"{label} must be 1–12.")
+    return month
+
+
+@dataclass
+class EntityType:
+    id: int
+    name: str
+    kind: str
+    frequency: str | None
+
+
+@dataclass
+class Entity:
+    id: int
+    type_id: int
+    name: str
+    start_month: str
+    end_month: str | None = None
+    notes: str | None = None
+    gnucash_account: str | None = None
+    balance: int | None = None
+    balance_as_of: str | None = None
+    apr: str | None = None
+    card_limit: int | None = None
+    due_day: int | None = None
+    due_month: int | None = None
+    deposit_day: int | None = None
+    deposit_month: int | None = None
+    pay_from: int | None = None
+    deposit_to: int | None = None
+    category: str | None = None
+    target_month: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def kind(self) -> str:
+        return str(self.extra.get("kind", ""))
+
+    @property
+    def frequency(self) -> str | None:
+        return self.extra.get("frequency")
+
+    def is_in_range(self, month: str) -> bool:
+        return in_range(month, self.start_month, self.end_month)
+
+    def is_shown(self, month: str) -> bool:
+        if not self.is_in_range(month):
+            return False
+        freq = self.frequency
+        kind = self.kind
+        if kind in ACCOUNT_KINDS or freq == "monthly" or freq is None:
+            return True
+        if freq == "yearly":
+            mm = int(month[5:7])
+            if kind == "expense":
+                return self.due_month == mm
+            if kind == "income":
+                return self.deposit_month == mm
+        return False
+
+
+def row_to_type(row: sqlite3.Row) -> EntityType:
+    return EntityType(
+        id=row["id"],
+        name=row["name"],
+        kind=row["kind"],
+        frequency=row["frequency"],
+    )
+
+
+def row_to_entity(row: sqlite3.Row) -> Entity:
+    keys = row.keys()
+    extra = {}
+    if "kind" in keys:
+        extra["kind"] = row["kind"]
+    if "frequency" in keys:
+        extra["frequency"] = row["frequency"]
+    return Entity(
+        id=row["id"],
+        type_id=row["type_id"],
+        name=row["name"],
+        start_month=row["start_month"],
+        end_month=row["end_month"],
+        notes=row["notes"],
+        gnucash_account=row["gnucash_account"],
+        balance=row["balance"],
+        balance_as_of=row["balance_as_of"],
+        apr=row["apr"],
+        card_limit=row["card_limit"],
+        due_day=row["due_day"],
+        due_month=row["due_month"],
+        deposit_day=row["deposit_day"],
+        deposit_month=row["deposit_month"],
+        pay_from=row["pay_from"],
+        deposit_to=row["deposit_to"],
+        category=row["category"],
+        target_month=row["target_month"],
+        extra=extra,
+    )
+
+
+class Store:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    def types(self) -> list[EntityType]:
+        rows = self.conn.execute(
+            "SELECT * FROM entity_types ORDER BY id"
+        ).fetchall()
+        return [row_to_type(r) for r in rows]
+
+    def type_by_id(self, type_id: int) -> EntityType:
+        row = self.conn.execute(
+            "SELECT * FROM entity_types WHERE id = ?", (type_id,)
+        ).fetchone()
+        if row is None:
+            raise ValidationError("Unknown type.")
+        return row_to_type(row)
+
+    def type_in_use(self, type_id: int) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM entities WHERE type_id = ? LIMIT 1", (type_id,)
+        ).fetchone()
+        return row is not None
+
+    def count_kind_freq(self, kind: str, frequency: str | None) -> int:
+        if frequency is None:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM entity_types WHERE kind = ? AND frequency IS NULL",
+                (kind,),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM entity_types WHERE kind = ? AND frequency = ?",
+                (kind, frequency),
+            ).fetchone()
+        return int(row[0])
+
+    def add_type(self, name: str, kind: str, frequency: str | None) -> EntityType:
+        name = _trim_name(name)
+        if kind not in KINDS:
+            raise ValidationError("Unknown kind.")
+        if kind in ("expense", "income"):
+            if frequency not in FREQUENCIES:
+                raise ValidationError("Expense and income types need a frequency.")
+        else:
+            if frequency is not None:
+                raise ValidationError("This kind cannot have a frequency.")
+        self._unique_type_name(name)
+        cur = self.conn.execute(
+            "INSERT INTO entity_types (name, kind, frequency) VALUES (?, ?, ?)",
+            (name, kind, frequency),
+        )
+        self.conn.commit()
+        type_id = cur.lastrowid
+        if type_id is None:
+            raise ValidationError("Could not save type.")
+        return self.type_by_id(type_id)
+
+    def _unique_type_name(self, name: str, *, exclude_id: int | None = None) -> None:
+        if exclude_id is None:
+            row = self.conn.execute(
+                "SELECT id FROM entity_types WHERE name = ? COLLATE NOCASE",
+                (name,),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT id FROM entity_types WHERE name = ? COLLATE NOCASE AND id != ?",
+                (name, exclude_id),
+            ).fetchone()
+        if row is not None:
+            raise ValidationError("A type with that name already exists.")
+
+    def update_type(
+        self,
+        type_id: int,
+        *,
+        name: str | None = None,
+        kind: str | None = None,
+        frequency: str | None | object = ...,
+    ) -> EntityType:
+        current = self.type_by_id(type_id)
+        new_name = _trim_name(name) if name is not None else current.name
+        new_kind = kind if kind is not None else current.kind
+        if frequency is ...:
+            new_freq = current.frequency
+        else:
+            new_freq = frequency  # type: ignore[assignment]
+        if new_kind not in KINDS:
+            raise ValidationError("Unknown kind.")
+        if new_kind in ("expense", "income"):
+            if new_freq not in FREQUENCIES:
+                raise ValidationError("Expense and income types need a frequency.")
+        else:
+            if new_freq is not None:
+                raise ValidationError("This kind cannot have a frequency.")
+        self._unique_type_name(new_name, exclude_id=type_id)
+        used = self.type_in_use(type_id)
+        last = self.count_kind_freq(current.kind, current.frequency) <= 1
+        kind_changed = new_kind != current.kind or new_freq != current.frequency
+        if kind_changed and used:
+            raise ValidationError("Kind and frequency are locked because the type is in use.")
+        if kind_changed and last:
+            raise ValidationError("Can't change the last type of this kind.")
+        self.conn.execute(
+            "UPDATE entity_types SET name = ?, kind = ?, frequency = ? WHERE id = ?",
+            (new_name, new_kind, new_freq, type_id),
+        )
+        self.conn.commit()
+        return self.type_by_id(type_id)
+
+    def delete_type(self, type_id: int) -> None:
+        current = self.type_by_id(type_id)
+        if self.type_in_use(type_id):
+            raise ValidationError("Can't remove a type that is in use.")
+        if self.count_kind_freq(current.kind, current.frequency) <= 1:
+            raise ValidationError("Can't remove the last type of this kind.")
+        self.conn.execute("DELETE FROM entity_types WHERE id = ?", (type_id,))
+        self.conn.commit()
+
+    def entities(self) -> list[Entity]:
+        rows = self.conn.execute(
+            """SELECT e.*, t.kind, t.frequency
+               FROM entities e JOIN entity_types t ON t.id = e.type_id
+               ORDER BY e.id"""
+        ).fetchall()
+        return [row_to_entity(r) for r in rows]
+
+    def entity(self, entity_id: int) -> Entity:
+        row = self.conn.execute(
+            """SELECT e.*, t.kind, t.frequency
+               FROM entities e JOIN entity_types t ON t.id = e.type_id
+               WHERE e.id = ?""",
+            (entity_id,),
+        ).fetchone()
+        if row is None:
+            raise ValidationError("Unknown entity.")
+        return row_to_entity(row)
+
+    def dependents(self, account_id: int) -> list[Entity]:
+        rows = self.conn.execute(
+            """SELECT e.*, t.kind, t.frequency
+               FROM entities e JOIN entity_types t ON t.id = e.type_id
+               WHERE e.pay_from = ? OR e.deposit_to = ?
+               ORDER BY e.id""",
+            (account_id, account_id),
+        ).fetchall()
+        return [row_to_entity(r) for r in rows]
+
+    def amount_in_effect(self, entity_id: int, month: str) -> int | None:
+        parse_month(month)
+        row = self.conn.execute(
+            """SELECT amount FROM amount_history
+               WHERE entity_id = ? AND effective_month <= ?
+               ORDER BY effective_month DESC LIMIT 1""",
+            (entity_id, month),
+        ).fetchone()
+        if row is None:
+            return None
+        return row["amount"]
+
+    def set_amount(
+        self, entity_id: int, month: str, amount: int | None, *, always_write: bool = False
+    ) -> None:
+        parse_month(month)
+        current = self.amount_in_effect(entity_id, month)
+        if not always_write and current == amount:
+            return
+        self.conn.execute(
+            """INSERT INTO amount_history (entity_id, effective_month, amount)
+               VALUES (?, ?, ?)
+               ON CONFLICT(entity_id, effective_month) DO UPDATE SET amount = excluded.amount""",
+            (entity_id, month, amount),
+        )
+
+    def categories(self) -> list[str]:
+        rows = self.conn.execute(
+            """SELECT DISTINCT category FROM entities
+               WHERE category IS NOT NULL AND category != ''
+               ORDER BY category COLLATE NOCASE"""
+        ).fetchall()
+        return [r[0] for r in rows]
+
+    def settings(self) -> dict[str, Any]:
+        row = self.conn.execute("SELECT * FROM settings WHERE id = 1").fetchone()
+        return dict(row)
+
+    def update_settings(self, **fields: Any) -> None:
+        current = self.settings()
+        gnucash_book = fields.get("gnucash_book", current["gnucash_book"])
+        match_window_days = fields.get("match_window_days", current["match_window_days"])
+        tolerance_pct = fields.get("tolerance_pct", current["tolerance_pct"])
+        tolerance_abs = fields.get("tolerance_abs", current["tolerance_abs"])
+        stale_months = fields.get("stale_months", current["stale_months"])
+        try:
+            days = int(match_window_days)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Match window must be 0–31 days.") from exc
+        if days < 0 or days > 31:
+            raise ValidationError("Match window must be 0–31 days.")
+        try:
+            stale = int(stale_months)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Stale months must be 1–24.") from exc
+        if stale < 1 or stale > 24:
+            raise ValidationError("Stale months must be 1–24.")
+        if isinstance(tolerance_pct, str):
+            pct = parse_pct(tolerance_pct)
+        else:
+            pct = parse_pct(str(tolerance_pct))
+        if isinstance(tolerance_abs, str):
+            abs_cents = parse_money(tolerance_abs, allow_negative=False)
+        else:
+            abs_cents = int(tolerance_abs)
+        if abs_cents is None or abs_cents < 0:
+            raise ValidationError("Tolerance must be at least $0.")
+        self.conn.execute(
+            """UPDATE settings SET gnucash_book = ?, match_window_days = ?,
+               tolerance_pct = ?, tolerance_abs = ?, stale_months = ? WHERE id = 1""",
+            (gnucash_book or "", days, pct, abs_cents, stale),
+        )
+        self.conn.commit()
+
+    def validate_entity_fields(self, fields: dict[str, Any], *, type_row: EntityType) -> dict[str, Any]:
+        kind = type_row.kind
+        freq = type_row.frequency
+        name = _trim_name(fields["name"])
+        start = parse_month(fields["start_month"])
+        end = fields.get("end_month")
+        end = parse_month(end) if end else None
+        if end is not None and end < start:
+            raise ValidationError("End month cannot be before start month.")
+        out: dict[str, Any] = {
+            "type_id": type_row.id,
+            "name": name,
+            "start_month": start,
+            "end_month": end,
+            "notes": fields.get("notes") or None,
+            "gnucash_account": (fields.get("gnucash_account") or None),
+            "category": (str(fields["category"]).strip() if fields.get("category") else None),
+            "balance": None,
+            "balance_as_of": None,
+            "apr": None,
+            "card_limit": None,
+            "due_day": None,
+            "due_month": None,
+            "deposit_day": None,
+            "deposit_month": None,
+            "pay_from": None,
+            "deposit_to": None,
+            "target_month": None,
+        }
+        if kind in ACCOUNT_KINDS:
+            if fields.get("balance") is None or fields.get("balance") == "":
+                raise ValidationError("Balance is required.")
+            if isinstance(fields.get("balance"), int):
+                out["balance"] = fields["balance"]
+            else:
+                out["balance"] = parse_money(str(fields["balance"]), allow_negative=True)
+            if not fields.get("balance_as_of"):
+                raise ValidationError("Balance as of is required.")
+            out["balance_as_of"] = parse_month(fields["balance_as_of"])
+        if kind in ("loan", "card"):
+            if fields.get("apr") in (None, ""):
+                raise ValidationError("APR is required.")
+            out["apr"] = parse_apr(str(fields["apr"]))
+            out["due_day"] = _day(fields.get("due_day"), "Due day")
+            pay_from = fields.get("pay_from")
+            if not pay_from:
+                raise ValidationError("Pay from is required.")
+            out["pay_from"] = int(pay_from)
+            self._require_kind(out["pay_from"], ("checking",), "Pay from", at=start)
+            target = fields.get("target_month")
+            if target:
+                out["target_month"] = parse_month(target)
+                if out["target_month"] < out["balance_as_of"]:
+                    raise ValidationError("Target month cannot be before balance as of.")
+        if kind == "card":
+            limit = fields.get("card_limit")
+            if limit not in (None, ""):
+                if isinstance(limit, int):
+                    cents = limit
+                else:
+                    cents = parse_money(str(limit), allow_negative=False)
+                if cents <= 0:
+                    raise ValidationError("Limit must be greater than $0.")
+                out["card_limit"] = cents
+        if kind == "expense":
+            out["due_day"] = _day(fields.get("due_day"), "Due day")
+            pay_from = fields.get("pay_from")
+            if not pay_from:
+                raise ValidationError("Pay from is required.")
+            out["pay_from"] = int(pay_from)
+            self._require_kind(out["pay_from"], ("checking", "card"), "Pay from", at=start)
+            if freq == "yearly":
+                out["due_month"] = _month_num(fields.get("due_month"), "Due month")
+        if kind == "income":
+            out["deposit_day"] = _day(fields.get("deposit_day"), "Deposit day")
+            deposit_to = fields.get("deposit_to")
+            if not deposit_to:
+                raise ValidationError("Deposit to is required.")
+            out["deposit_to"] = int(deposit_to)
+            self._require_kind(out["deposit_to"], ("checking",), "Deposit to", at=start)
+            if freq == "yearly":
+                out["deposit_month"] = _month_num(fields.get("deposit_month"), "Deposit month")
+        guid = out["gnucash_account"]
+        if guid:
+            clash = self.conn.execute(
+                """SELECT e.id FROM entities e
+                   JOIN entity_types t ON t.id = e.type_id
+                   WHERE e.gnucash_account = ? AND t.kind IN ('checking','loan','card')""",
+                (guid,),
+            ).fetchone()
+            exclude = fields.get("id")
+            if clash is not None and clash[0] != exclude and kind in ACCOUNT_KINDS:
+                raise ValidationError("Another account already uses that book account.")
+        return out
+
+    def _require_kind(
+        self, entity_id: int, kinds: tuple[str, ...], label: str, *, at: str
+    ) -> Entity:
+        other = self.entity(entity_id)
+        if other.kind not in kinds:
+            raise ValidationError(f"{label} must be a {' or '.join(kinds)} entity.")
+        if not other.is_in_range(at):
+            raise ValidationError(f"{label} is not in range in {at}.")
+        return other
+
+    def add_entity(self, fields: dict[str, Any]) -> Entity:
+        type_row = self.type_by_id(int(fields["type_id"]))
+        cleaned = self.validate_entity_fields(fields, type_row=type_row)
+        cols = list(cleaned.keys())
+        cur = self.conn.execute(
+            f"INSERT INTO entities ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+            [cleaned[c] for c in cols],
+        )
+        entity_id = cur.lastrowid
+        if entity_id is None:
+            raise ValidationError("Could not save entity.")
+        if type_row.kind in ("expense", "income", "loan", "card"):
+            amount = fields.get("amount")
+            if type_row.kind == "card" and amount in (None, ""):
+                self.set_amount(entity_id, cleaned["start_month"], None, always_write=True)
+            else:
+                if type_row.kind == "loan" and amount in (None, ""):
+                    raise ValidationError("Payment is required.")
+                if type_row.kind in ("expense", "income") and amount in (None, ""):
+                    raise ValidationError("Amount is required.")
+                if isinstance(amount, int):
+                    cents = amount
+                else:
+                    cents = parse_money(str(amount), allow_negative=False)
+                self.set_amount(entity_id, cleaned["start_month"], cents, always_write=True)
+        self._save_rule(entity_id, fields, type_row.kind, cleaned.get("gnucash_account"))
+        self.conn.commit()
+        return self.entity(entity_id)
+
+    def update_entity(self, entity_id: int, fields: dict[str, Any], *, selected_month: str) -> Entity:
+        existing = self.entity(entity_id)
+        fields = dict(fields)
+        fields["id"] = entity_id
+        type_id = int(fields.get("type_id", existing.type_id))
+        type_row = self.type_by_id(type_id)
+        if type_row.kind != existing.kind:
+            raise ValidationError("Type can only change within the same kind.")
+        cleaned = self.validate_entity_fields(fields, type_row=type_row)
+        self._check_dependents(existing, cleaned)
+        assignments = ", ".join(f"{c} = ?" for c in cleaned)
+        self.conn.execute(
+            f"UPDATE entities SET {assignments} WHERE id = ?",
+            [cleaned[c] for c in cleaned] + [entity_id],
+        )
+        new_start = cleaned["start_month"]
+        if new_start < existing.start_month and existing.kind != "checking":
+            earliest = self.conn.execute(
+                """SELECT effective_month FROM amount_history
+                   WHERE entity_id = ? ORDER BY effective_month LIMIT 1""",
+                (entity_id,),
+            ).fetchone()
+            if earliest is not None and earliest[0] > new_start:
+                self.conn.execute(
+                    """UPDATE amount_history SET effective_month = ?
+                       WHERE entity_id = ? AND effective_month = ?""",
+                    (new_start, entity_id, earliest[0]),
+                )
+        if existing.kind in ("expense", "income", "loan", "card") and "amount" in fields:
+            amount = fields.get("amount")
+            if existing.kind == "card" and amount in (None, ""):
+                pass
+            else:
+                if isinstance(amount, int):
+                    cents = amount
+                elif amount in (None, ""):
+                    raise ValidationError("Amount is required.")
+                else:
+                    cents = parse_money(str(amount), allow_negative=False)
+                self.set_amount(entity_id, selected_month, cents)
+        self._save_rule(entity_id, fields, type_row.kind, cleaned.get("gnucash_account"))
+        self.conn.commit()
+        return self.entity(entity_id)
+
+    def _check_dependents(self, existing: Entity, cleaned: dict[str, Any]) -> None:
+        if existing.kind not in ("checking", "card"):
+            return
+        deps = self.dependents(existing.id)
+        if not deps:
+            return
+        new_start = cleaned["start_month"]
+        new_end = cleaned["end_month"]
+        if new_start > existing.start_month:
+            early = [d for d in deps if d.start_month < new_start]
+            if early:
+                names = ", ".join(d.name for d in early)
+                raise ValidationError(
+                    f"Can't move start month: dependents start earlier ({names})."
+                )
+        if new_end is not None:
+            blocked = [d for d in deps if d.start_month > new_end]
+            if blocked:
+                names = ", ".join(d.name for d in blocked)
+                raise ValidationError(
+                    f"Can't end before dependents start ({names})."
+                )
+
+    def delete_entity(self, entity_id: int) -> None:
+        existing = self.entity(entity_id)
+        if existing.kind in ("checking", "card"):
+            deps = self.dependents(entity_id)
+            if deps:
+                names = ", ".join(d.name for d in deps)
+                raise ValidationError(
+                    f"Can't delete while other entities use it ({names}). Deactivate instead."
+                )
+        self.conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
+        self.conn.commit()
+
+    def snapshot_entity(self, entity_id: int) -> dict[str, Any]:
+        ent = dict(
+            self.conn.execute("SELECT * FROM entities WHERE id = ?", (entity_id,)).fetchone()
+        )
+        amounts = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT * FROM amount_history WHERE entity_id = ?", (entity_id,)
+            )
+        ]
+        entries = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT * FROM month_entries WHERE entity_id = ?", (entity_id,)
+            )
+        ]
+        rule = self.conn.execute(
+            "SELECT * FROM rules WHERE entity_id = ?", (entity_id,)
+        ).fetchone()
+        ignored = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT rowid as rowid, * FROM ignored WHERE entity_id = ?",
+                (entity_id,),
+            )
+        ]
+        return {
+            "entity": ent,
+            "amount_history": amounts,
+            "month_entries": entries,
+            "rule": dict(rule) if rule else None,
+            "ignored": ignored,
+        }
+
+    def restore_snapshot(self, snap: dict[str, Any]) -> None:
+        ent = snap["entity"]
+        cols = list(ent.keys())
+        self.conn.execute("DELETE FROM entities WHERE id = ?", (ent["id"],))
+        self.conn.execute(
+            f"INSERT INTO entities ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+            [ent[c] for c in cols],
+        )
+        self.conn.execute("DELETE FROM amount_history WHERE entity_id = ?", (ent["id"],))
+        for row in snap["amount_history"]:
+            self.conn.execute(
+                "INSERT INTO amount_history (entity_id, effective_month, amount) VALUES (?, ?, ?)",
+                (row["entity_id"], row["effective_month"], row["amount"]),
+            )
+        self.conn.execute("DELETE FROM month_entries WHERE entity_id = ?", (ent["id"],))
+        for row in snap["month_entries"]:
+            self.conn.execute(
+                "INSERT INTO month_entries (entity_id, month, paid, note) VALUES (?, ?, ?, ?)",
+                (row["entity_id"], row["month"], row["paid"], row["note"]),
+            )
+        self.conn.execute("DELETE FROM rules WHERE entity_id = ?", (ent["id"],))
+        if snap["rule"]:
+            r = snap["rule"]
+            self.conn.execute(
+                """INSERT INTO rules (entity_id, description_contains, tolerance_pct, tolerance_abs)
+                   VALUES (?, ?, ?, ?)""",
+                (
+                    r["entity_id"],
+                    r["description_contains"],
+                    r["tolerance_pct"],
+                    r["tolerance_abs"],
+                ),
+            )
+        self.conn.commit()
+
+    def _save_rule(
+        self,
+        entity_id: int,
+        fields: dict[str, Any],
+        kind: str,
+        gnucash_account: str | None,
+    ) -> None:
+        text = fields.get("rule_text")
+        if text is None and "tolerance_pct_override" not in fields and "tolerance_abs_override" not in fields:
+            return
+        if kind == "checking" and (
+            (text or "").strip()
+            or fields.get("tolerance_pct_override") not in (None, "")
+            or fields.get("tolerance_abs_override") not in (None, "")
+        ):
+            raise ValidationError("Checking entities can't have a match rule.")
+        trimmed = (text or "").strip()
+        pct_raw = fields.get("tolerance_pct_override")
+        abs_raw = fields.get("tolerance_abs_override")
+        pct = None if pct_raw in (None, "") else parse_pct(str(pct_raw))
+        abs_cents = None
+        if abs_raw not in (None, ""):
+            if isinstance(abs_raw, int):
+                abs_cents = abs_raw
+            else:
+                abs_cents = parse_money(str(abs_raw), allow_negative=False)
+        if not trimmed and pct is None and abs_cents is None:
+            self.conn.execute("DELETE FROM rules WHERE entity_id = ?", (entity_id,))
+            return
+        if not trimmed and (pct is not None or abs_cents is not None) and not gnucash_account:
+            raise ValidationError("Set match text or remove the tolerance override first.")
+        if not trimmed and not gnucash_account:
+            raise ValidationError("Match text cannot be blank.")
+        self.conn.execute(
+            """INSERT INTO rules (entity_id, description_contains, tolerance_pct, tolerance_abs)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(entity_id) DO UPDATE SET
+                 description_contains = excluded.description_contains,
+                 tolerance_pct = excluded.tolerance_pct,
+                 tolerance_abs = excluded.tolerance_abs""",
+            (entity_id, trimmed if trimmed else "", pct, abs_cents),
+        )
+
+    def same_name_overlap(self, name: str, start: str, end: str | None, *, exclude_id: int | None = None) -> list[Entity]:
+        folded = _trim_name(name).casefold()
+        hits = []
+        for ent in self.entities():
+            if exclude_id is not None and ent.id == exclude_id:
+                continue
+            if ent.name.strip().casefold() != folded:
+                continue
+            if _ranges_overlap(start, end, ent.start_month, ent.end_month):
+                if _shown_overlap(self, ent, start, end, name):
+                    hits.append(ent)
+        return hits
+
+
+def _ranges_overlap(a0: str, a1: str | None, b0: str, b1: str | None) -> bool:
+    a_end = a1 or "2999-12"
+    b_end = b1 or "2999-12"
+    return a0 <= b_end and b0 <= a_end
+
+
+def _shown_overlap(store: Store, other: Entity, start: str, end: str | None, name: str) -> bool:
+    # Conservative: if both can be shown in some common month.
+    return True
