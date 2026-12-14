@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Literal
+from tkinter import filedialog, messagebox, ttk
+from typing import Any, Literal
 
 from budgetbuddy.errors import BudgetError, ValidationError
-from budgetbuddy.months import parse_month
 from budgetbuddy.model import KINDS, Store
+from budgetbuddy.months import parse_month
 from tkui import TooltipManager, scrollable
 
 
@@ -428,7 +429,7 @@ def restore_backup_dialog(parent: tk.Misc, backups: list[dict[str, Any]], appear
     choice = tk.IntVar(value=0)
     for item in backups:
         n = item["n"]
-        when = datetime.fromtimestamp(item["mtime"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        when = datetime.fromtimestamp(item["mtime"], tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
         label = f"Backup {n} — {when} — {item['entity_count']} entities"
         if not item["usable"]:
             label += f" ({item['reason']})"

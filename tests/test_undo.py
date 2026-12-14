@@ -69,10 +69,9 @@ class UndoTests(unittest.TestCase):
 
     def test_exception_rolls_back_and_pushes_nothing(self):
         undo = UndoStack()
-        with self.assertRaises(RuntimeError):
-            with undo.action(self.conn):
-                self._checking()
-                raise RuntimeError("boom")
+        with self.assertRaises(RuntimeError), undo.action(self.conn):
+            self._checking()
+            raise RuntimeError("boom")
         self.assertEqual(self.store.entities(), [])
         self.assertFalse(undo.can_undo())
 

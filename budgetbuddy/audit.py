@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 import calendar
-import sqlite3
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
 from budgetbuddy.detect import detect_recurring
 from budgetbuddy.gnucash import Book
+from budgetbuddy.money import format_money
 from budgetbuddy.months import add_months
 from budgetbuddy.monthview import amount_for, attach_kinds
-from budgetbuddy.money import format_money
 
 FINDING_TYPES = ('untracked','missing','amount_drift','balance_drift','stale','link_broken')
 FINDING_LABELS = {'untracked':'Untracked','missing':'Missing','amount_drift':'Amount drift','balance_drift':'Balance drift','stale':'Stale','link_broken':'Link broken'}
@@ -75,9 +74,10 @@ def _occurrences(store, e, selected):
     out = []
     for offset in (-1, 0, 1):
         mon = add_months(selected, offset)
-        if e.frequency == 'yearly' and e.kind in ('expense', 'income'):
-            if (e.due_month if e.kind == 'expense' else e.deposit_month) != int(mon[5:7]):
-                continue
+        if e.frequency == 'yearly' and e.kind in ('expense', 'income') and (
+            (e.due_month if e.kind == 'expense' else e.deposit_month) != int(mon[5:7])
+        ):
+            continue
         day = e.deposit_day if e.kind == 'income' else e.due_day
         if not day or not amount_for(store, e, mon):
             continue
@@ -209,7 +209,7 @@ def run_audit(store, month: str, book: Book | None) -> AuditResult:
         matched=assignments.get((e.id,month))
         if matched is not None:
             actual=matched; rule=_rule(store,e)
-            pct=Decimal((rule['tolerance_pct'] if rule and rule['tolerance_pct'] is not None else settings['tolerance_pct']))/100
+            pct=Decimal(rule['tolerance_pct'] if rule and rule['tolerance_pct'] is not None else settings['tolerance_pct'])/100
             abst=int(rule['tolerance_abs'] if rule and rule['tolerance_abs'] is not None else settings['tolerance_abs'])
             if abs(actual-amount)>max(int(Decimal(amount)*pct),abst):findings.append(Finding('amount_drift',f'{e.name} is {format_money(amount)} in app, {format_money(actual)} in GnuCash',e.id,month,e.gnucash_account,matched_amount=actual,can_update_amount=not(e.kind=='card' and store.amount_in_effect(e.id,month) is None)))
         else:findings.append(Finding('missing',f'{e.name}: no matching GnuCash transaction',e.id,month,e.gnucash_account))

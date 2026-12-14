@@ -13,7 +13,7 @@ from budgetbuddy.model import Store
 from budgetbuddy.undo import UndoStack
 
 sys.path.insert(0, str(Path(__file__).parent))
-from test_wizard import _make_book  # noqa: E402
+from test_wizard import _make_book
 
 
 class EditFlowTests(unittest.TestCase):

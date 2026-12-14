@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import os
+import contextlib
 import sqlite3
 import tkinter as tk
-from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from budgetbuddy import APP_NAME, SCHEMA_VERSION
@@ -22,10 +21,10 @@ from budgetbuddy.db import (
     quick_check,
     rotate_backups,
 )
-from budgetbuddy.errors import BudgetError, ValidationError
-from budgetbuddy.money import format_money
+from budgetbuddy.errors import BudgetError
 from budgetbuddy.importdata import validated_dump
 from budgetbuddy.model import Store
+from budgetbuddy.money import format_money
 from budgetbuddy.prefs import save_prefs
 from budgetbuddy.ui.appearance import Appearance
 from budgetbuddy.ui.dialogs import (
@@ -42,7 +41,14 @@ from budgetbuddy.ui.month_tab import MonthPane
 from budgetbuddy.ui.proj_tab import ProjPane
 from budgetbuddy.ui.wizard import import_from_gnucash
 from budgetbuddy.undo import UndoStack
-from tkui import FontSizeButtons, ThemeManager, ThemeSelector, TooltipManager, ensure_dpi_awareness, header_bar
+from tkui import (
+    FontSizeButtons,
+    ThemeManager,
+    ThemeSelector,
+    TooltipManager,
+    ensure_dpi_awareness,
+    header_bar,
+)
 
 
 def _focus_is_entry(widget: tk.Misc | None) -> bool:
@@ -215,7 +221,7 @@ class MainWindow:
         path = self.book_var.get().strip()
         try:
             self.store.update_settings(gnucash_book=path)
-        except Exception as exc:
+        except BudgetError as exc:
             self._fail(exc)
             return
         if not path:
@@ -290,7 +296,7 @@ class MainWindow:
             self.conn.commit()
             self.undo.clear()
             self.store = Store(self.conn)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - roll back any failure, then report it
             self.conn.rollback()
             self._fail(exc)
             return
@@ -320,7 +326,7 @@ class MainWindow:
             self.conn.commit()
             self.undo.clear()
             self.store = Store(self.conn)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - roll back any failure, then report it
             self.conn.rollback()
             self._fail(exc)
             return
@@ -469,14 +475,10 @@ class MainWindow:
         )
 
     def close(self) -> None:
-        try:
+        with contextlib.suppress(sqlite3.Error):
             self.conn.close()
-        except Exception:
-            pass
-        try:
+        with contextlib.suppress(OSError):
             self.lock.release()
-        except Exception:
-            pass
         self.root.destroy()
 
 

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass, field
 from datetime import date
 
 from budgetbuddy.gnucash import Book
 from budgetbuddy.model import Store
-from budgetbuddy.months import add_months, last_day, split_month
 from budgetbuddy.money import cents_to_decimal
+from budgetbuddy.months import add_months, last_day, split_month
 
 
 def _ymd(raw: str) -> str:
@@ -223,7 +224,7 @@ def _test_group(
         return None
     kept.sort(key=lambda m: (m.post_date, m.enter_date, m.tx_guid))
     lo, hi = (25, 35) if frequency == "monthly" else (350, 380)
-    for prev, cur in zip(kept, kept[1:]):
+    for prev, cur in itertools.pairwise(kept):
         a, b = _as_date(prev.post_date), _as_date(cur.post_date)
         if a is None or b is None:
             return None

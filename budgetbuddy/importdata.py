@@ -6,7 +6,11 @@ import sqlite3
 from typing import Any
 
 from budgetbuddy import SCHEMA_VERSION
-from budgetbuddy.db import connect, create_new_db, load_app_data_into, migrate, schema_version
+from budgetbuddy.db import (
+    load_app_data_into,
+    migrate,
+    schema_version,
+)
 from budgetbuddy.errors import BudgetError, ValidationError
 from budgetbuddy.model import ACCOUNT_KINDS, KINDS, Store
 from budgetbuddy.months import parse_month
@@ -46,11 +50,10 @@ def validate_loaded(conn: sqlite3.Connection) -> None:
         parse_month(ent.start_month)
         if ent.end_month:
             parse_month(ent.end_month)
-        if t.kind in ACCOUNT_KINDS:
-            if ent.gnucash_account:
-                if ent.gnucash_account in guids:
-                    raise ValidationError("Another account already uses that book account.")
-                guids.add(ent.gnucash_account)
+        if t.kind in ACCOUNT_KINDS and ent.gnucash_account:
+            if ent.gnucash_account in guids:
+                raise ValidationError("Another account already uses that book account.")
+            guids.add(ent.gnucash_account)
         if t.kind != "checking":
             row = conn.execute(
                 """SELECT COUNT(*) FROM amount_history

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import tkinter as tk
+from collections.abc import Callable
 from tkinter import ttk
-from typing import Any, Callable
+from typing import Any
 
 from budgetbuddy.errors import BookError, ValidationError
 from budgetbuddy.model import Entity, Store
@@ -328,7 +329,7 @@ def entity_dialog(
     # ---- Basics -----------------------------------------------------------
     section("Basics")
     same_kind = [(t.id, t.name) for t in store.types() if t.kind == kind]
-    type_var, type_cb, _ = combo("Type", "type", same_kind, type_row.id, tip="Type (only types of the same kind).")
+    type_var, _type_cb, _ = combo("Type", "type", same_kind, type_row.id, tip="Type (only types of the same kind).")
     entry("Name", "name", val("name", ""), tip="Shown in the Month tab.")
     entry("Start month", "start_month", val("start_month", month), hint="YYYY-MM", tip="First month it's shown.")
     entry("End month", "end_month", val("end_month", ""), hint="blank = no end", tip="Last month it's shown; blank keeps it running.")

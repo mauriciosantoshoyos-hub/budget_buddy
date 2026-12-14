@@ -3,7 +3,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from budgetbuddy.paths import config_dir, data_dir, db_path, log_path, prefs_path, state_dir
+from budgetbuddy.paths import (
+    config_dir,
+    data_dir,
+    db_path,
+    log_path,
+    prefs_path,
+    state_dir,
+)
 
 
 class PathTests(unittest.TestCase):

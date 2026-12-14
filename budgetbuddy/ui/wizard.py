@@ -8,10 +8,22 @@ from tkinter import messagebox, ttk
 from budgetbuddy.detect import detect_recurring
 from budgetbuddy.errors import BookError, ValidationError
 from budgetbuddy.gnucash import Book
-from budgetbuddy.money import format_money
-from budgetbuddy.money import parse_money
-from budgetbuddy.ui.dialogs import bind_dialog_keys, bound_toplevel, dialog_shell, table_with_scroll, wait_modal
-from budgetbuddy.wizard import GNUCASH_KIND, debt_defaults, import_book_accounts, import_recurring, linked_account_guids
+from budgetbuddy.money import format_money, parse_money
+from budgetbuddy.ui.dialogs import (
+    bind_dialog_keys,
+    bound_toplevel,
+    dialog_shell,
+    table_with_scroll,
+    wait_modal,
+)
+from budgetbuddy.wizard import (
+    GNUCASH_KIND,
+    account_summary,
+    debt_defaults,
+    import_book_accounts,
+    import_recurring,
+    linked_account_guids,
+)
 
 
 def _set_tick(tree: ttk.Treeview, iid: str, on: bool) -> None:
@@ -126,31 +138,55 @@ def import_from_gnucash(host) -> None:
             ("pick", "", 40),
             ("name", "Name", 180),
             ("kind", "Kind", 90),
-            ("path", "Book path", 420),
+            ("balance", f"Balance {month}-01", 180),
+            ("path", "Book path", 360),
         ),
     )
     card.grid(row=2, column=0, sticky="nsew", pady=8)
     already = linked_account_guids(host.store)
     kind_label = {"BANK": "checking", "CREDIT": "card", "LIABILITY": "loan"}
     ticked: set[str] = set()
+    unused: set[str] = set()
+    day1_names: list[str] = []
     for acc in sorted(book.step1_accounts(), key=lambda a: a.path.casefold()):
         disabled = acc.guid in already
+        info = account_summary(book, acc.guid, month)
+        if not info["used"]:
+            unused.add(acc.guid)
+            bal_text = "no transactions"
+        else:
+            bal_text = format_money(info["balance"])
+        if info["day1_count"]:
+            day1_names.append(acc.name)
+            bal_text += " *"
         tree.insert(
             "",
             "end",
             iid=acc.guid,
-            values=("—" if disabled else "☐", acc.name, kind_label[acc.account_type], acc.path),
+            values=("—" if disabled else "☐", acc.name, kind_label[acc.account_type], bal_text, acc.path),
         )
     _lock_columns(tree)
     _bind_row_toggle(tree, ticked, already)
-    btn_all = ttk.Button(actions, text="Select all", command=lambda: _select_all(tree, ticked))
+    def select_used() -> None:
+        _select_all(tree, ticked)
+        for iid in unused & ticked:
+            ticked.discard(iid)
+            _set_tick(tree, iid, False)
+
+    btn_all = ttk.Button(actions, text="Select all", command=select_used)
     btn_none = ttk.Button(actions, text="Deselect all", command=lambda: _deselect_all(tree, ticked))
     btn_all.pack(side="left")
     btn_none.pack(side="left", padx=6)
     tips = host.tooltips
-    tips.attach(btn_all, "Tick every account that is not already linked.")
+    tips.attach(btn_all, "Tick every account that is not already linked and has transactions.")
     tips.attach(btn_none, "Clear every tick.")
-    err = ttk.Label(frm, text="Click a row to tick. Next imports the ticked accounts, then scans bills and income.")
+    hint = "Click a row to tick. Next imports the ticked accounts, then scans bills and income."
+    if day1_names:
+        hint += (
+            f"\n* {len(day1_names)} account(s) have transactions dated {month}-01 (e.g. opening balances). "
+            "Day-1 transactions aren't in the balance shown — pick the next month as start month to include them."
+        )
+    err = ttk.Label(frm, text=hint, wraplength=800, justify="left")
     err.grid(row=3, column=0, sticky="ew")
 
     def next_step() -> None:
@@ -183,7 +219,7 @@ def import_from_gnucash(host) -> None:
     tips.attach(btn_next_bar, "Import ticked accounts, then scan recurring items (Enter).")
     bind_dialog_keys(win, next_step, cancel)
     win.bind("<Return>", lambda e: (next_step(), "break")[1])
-    win.bind("<Control-a>", lambda e: (_select_all(tree, ticked), "break")[1])
+    win.bind("<Control-a>", lambda e: (select_used(), "break")[1])
     win.protocol("WM_DELETE_WINDOW", cancel)
     host.manager.repaint(win)
     wait_modal(host.root, win)

@@ -6,9 +6,12 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from budgetbuddy.errors import ValidationError
-from budgetbuddy.model import Store
 from budgetbuddy.money import format_money
-from budgetbuddy.months import LAST_MONTH, FIRST_MONTH, add_months, parse_month, surrounding_months
+from budgetbuddy.months import (
+    add_months,
+    parse_month,
+    surrounding_months,
+)
 from budgetbuddy.monthview import SECTION_TITLES, SECTIONS, build_month
 from budgetbuddy.ui.audit_panel import AuditPanel
 from budgetbuddy.ui.dialogs import table_with_scroll

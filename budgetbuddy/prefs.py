@@ -11,7 +11,7 @@ from typing import Any
 
 from budgetbuddy.errors import ValidationError
 from budgetbuddy.months import parse_month
-from budgetbuddy.paths import config_dir, prefs_path
+from budgetbuddy.paths import prefs_path
 
 DEFAULT_TEXT_SIZE = 11
 MIN_TEXT_SIZE = 8
@@ -32,7 +32,7 @@ DEFAULT_HORIZON = 12
 
 
 def _round_half_up_int(value: float) -> int:
-    return int(math.floor(value + 0.5))
+    return math.floor(value + 0.5)
 
 
 def clamp_text_size(value: Any) -> int:

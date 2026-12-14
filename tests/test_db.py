@@ -1,22 +1,20 @@
 import os
-import stat
 import tempfile
 import unittest
 from pathlib import Path
 
+from budgetbuddy import SCHEMA_VERSION
 from budgetbuddy.db import (
     SCHEMA_SQL,
     create_new_db,
     dump_app_data,
     export_json,
-    open_app_db,
     parse_export,
     quick_check,
     rotate_backups,
     schema_version,
 )
-from budgetbuddy import SCHEMA_VERSION
-from budgetbuddy.paths import backup_path, db_path, lock_path
+from budgetbuddy.paths import backup_path, db_path
 
 
 class DbTests(unittest.TestCase):

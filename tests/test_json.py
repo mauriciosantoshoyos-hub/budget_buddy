@@ -6,7 +6,6 @@ from pathlib import Path
 from budgetbuddy.db import create_new_db, dump_app_data
 from budgetbuddy.errors import ValidationError
 from budgetbuddy.importdata import validated_dump
-from budgetbuddy.model import Store
 
 
 class JsonImportTests(unittest.TestCase):

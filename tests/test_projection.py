@@ -1,12 +1,13 @@
 import os
 import tempfile
 import unittest
-from pathlib import Path
 from datetime import date
+from pathlib import Path
 
 from budgetbuddy.db import create_new_db
 from budgetbuddy.model import Store
 from budgetbuddy.projection import simulate
+
 
 class ProjectionTests(unittest.TestCase):
     def setUp(self):
@@ -30,7 +31,7 @@ class ProjectionTests(unittest.TestCase):
         c=self.checking(start='2026-02',balance=50,end='2026-02'); pts=simulate(self.store,'2026-01',3,payoff=False).points
         self.assertNotIn(c.id,pts[0].checking); self.assertIn(c.id,pts[31].checking); self.assertNotIn(c.id,pts[-1].checking)
     def test_below_zero_grouped_per_account_with_worst_balance(self):
-        c=self.checking(balance=-100); sim=simulate(self.store,'2026-01',1,payoff=False); w=[x for x in sim.warnings if x.kind=='below_zero']
+        self.checking(balance=-100); sim=simulate(self.store,'2026-01',1,payoff=False); w=[x for x in sim.warnings if x.kind=='below_zero']
         self.assertEqual(len(w),1); self.assertEqual((w[0].start,w[0].end),('2026-01-01','2026-01-31')); self.assertIn('lowest −$1.00',w[0].text)
     def test_yearly_items_and_year_rollover(self):
         c=self.checking(); self.store.add_entity({'type_id':self._type('Yearly Income').id,'name':'Bonus','start_month':'2999-12','amount':1000,'deposit_day':1,'deposit_month':12,'deposit_to':c.id})
@@ -41,5 +42,52 @@ class ProjectionTests(unittest.TestCase):
         c=self.checking(balance=100000); card=self.store.add_entity({'type_id':self._type('Credit Card').id,'name':'Card','start_month':'2026-01','balance':10000,'balance_as_of':'2026-01','apr':'12','due_day':1,'pay_from':c.id,'amount':0})
         # Override is zero, no charge: first-month interest is charged.
         self.assertEqual(simulate(self.store,'2026-01',1,payoff=False).points[0].debts[card.id],10100)
+
+    # --- payoff run, spec §7 cases 1-6 -----------------------------------
+    def loan(self,c,balance,apr,payment,end=None,start='2026-01'):
+        return self.store.add_entity({'type_id':self._type('Loan').id,'name':f'L{balance}{apr}{payment}{end}','start_month':start,'end_month':end,
+            'balance':balance,'balance_as_of':start,'apr':apr,'due_day':1,'pay_from':c.id,'amount':payment})
+    def card(self,c,balance,amount,apr='0'):
+        return self.store.add_entity({'type_id':self._type('Credit Card').id,'name':'Card','start_month':'2026-01','balance':balance,
+            'balance_as_of':'2026-01','apr':apr,'due_day':1,'pay_from':c.id,'amount':amount})
+    def charge(self,card,amount):
+        self.store.add_entity({'type_id':self._type('Monthly Expense').id,'name':'Charge','start_month':'2026-01','amount':amount,'due_day':1,'pay_from':card.id})
+    def payoff(self,eid,start='2026-01'):
+        return next(p for p in simulate(self.store,start,3).payoff if p.entity_id==eid).text
+    def test_payoff_case1_paid_off(self):
+        c=self.checking(); self.assertEqual(self.payoff(self.loan(c,0,'5',100).id),'Paid off')
+    def test_payoff_case2_paid_in_full(self):
+        c=self.checking(); k=self.card(c,0,None); self.charge(k,5000)
+        self.assertEqual(self.payoff(k.id),'Paid in full')
+    def test_payoff_case3_month(self):
+        c=self.checking(); self.assertEqual(self.payoff(self.loan(c,100000,'0',25000).id),'2026-04')
+    def test_payoff_case3_card_entered_at_zero_needs_positive_first(self):
+        c=self.checking(); k=self.card(c,0,3000); self.charge(k,5000)
+        self.store.update_entity(k.id,{'amount':20000},selected_month='2026-02')
+        self.assertEqual(self.payoff(k.id),'2026-02')
+        w=[x for x in simulate(self.store,'2026-01',3,payoff=False).warnings if x.kind=='override_below_auto']
+        self.assertEqual([(x.start,x.end,x.text) for x in w],[('2026-01','2026-01','Card payment is below its charges')])
+    def test_payoff_case4_ended(self):
+        c=self.checking(); self.assertEqual(self.payoff(self.loan(c,100000,'0',25000,end='2026-02').id),'Ended 2026-02')
+    def test_payoff_case5_never(self):
+        c=self.checking(); self.assertEqual(self.payoff(self.loan(c,100000,'12',1000).id),'Never (payment ≤ interest)')
+    def test_payoff_case5_ignores_end_month_past_run(self):
+        c=self.checking(); self.assertEqual(self.payoff(self.loan(c,100000,'12',1000,end='2999-12').id),'Never (payment ≤ interest)')
+    def test_payoff_case6_over_30_years(self):
+        c=self.checking(); self.assertEqual(self.payoff(self.loan(c,100000,'12',1001).id),'> 30 years')
+    def test_payoff_in_360th_month(self):
+        # 0% APR, 359 payments of 1 leave 1 cent: cleared in the 360th month.
+        c=self.checking(); l=self.loan(c,360,'0',1); self.assertEqual(self.payoff(l.id),'2055-12')
+    def test_payoff_lists_payment_from_debt_start(self):
+        c=self.checking(); l=self.loan(c,10000,'0',2500,start='2026-02')
+        p=next(p for p in simulate(self.store,'2026-01',3).payoff if p.entity_id==l.id)
+        self.assertEqual((p.payment,p.text),(2500,'2026-05'))
+    def test_payoff_skips_debt_outside_horizon(self):
+        c=self.checking(); l=self.loan(c,10000,'0',2500,start='2027-01')
+        self.assertFalse([p for p in simulate(self.store,'2026-01',3).payoff if p.entity_id==l.id])
+
+    def test_amounts_continue_past_year_2999(self):
+        c=self.checking(start='2999-12'); self.store.add_entity({'type_id':self._type('Monthly Income').id,'name':'Pay','start_month':'2999-12','amount':500,'deposit_day':1,'deposit_to':c.id})
+        sim=simulate(self.store,'2999-12',3,payoff=False); self.assertEqual(sim.points[-1].checking[c.id],1500)
 
 if __name__=='__main__': unittest.main()

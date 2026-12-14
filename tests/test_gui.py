@@ -1,3 +1,4 @@
+import contextlib
 import os
 import unittest
 
@@ -9,13 +10,15 @@ def _has_display() -> bool:
         return False
     try:
         import tkinter as tk
-
+    except ImportError:
+        return False
+    try:
         root = tk.Tk()
         root.withdraw()
         root.update_idletasks()
         root.destroy()
         return True
-    except Exception:
+    except tk.TclError:
         return False
 
 
@@ -23,11 +26,11 @@ def _has_display() -> bool:
 class GuiTests(unittest.TestCase):
     def setUp(self):
         import tempfile
+        import tkinter as tk
         from pathlib import Path
 
         from budgetbuddy.db import InstanceLock, create_new_db
         from budgetbuddy.ui.main import MainWindow
-        import tkinter as tk
 
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -44,14 +47,12 @@ class GuiTests(unittest.TestCase):
         self.root.update_idletasks()
 
     def tearDown(self):
-        try:
+        from tkinter import TclError
+
+        with contextlib.suppress(TclError):
             self.win.close()
-        except Exception:
-            pass
-        try:
+        with contextlib.suppress(TclError):
             self.root.destroy()
-        except Exception:
-            pass
 
     def test_tabs(self):
         tabs = [self.win.notebook.tab(i, "text") for i in range(len(self.win.notebook.tabs()))]
@@ -135,7 +136,7 @@ class GuiTests(unittest.TestCase):
         return chk, power
 
     def test_audit_panel_flow(self):
-        chk, power = self._audit_fixture()
+        _chk, power = self._audit_fixture()
         pane = self.win.month_pane
         pane.refresh()
         pane.run_audit()
@@ -236,7 +237,7 @@ class GuiTests(unittest.TestCase):
         cards = [e for e in self.win.store.entities() if e.kind == "card"]
         self.assertEqual(len(cards), 1)
         self.assertEqual(cards[0].due_day, 7)
-        chk = [e for e in self.win.store.entities() if e.kind == "checking"][0]
+        chk = next(e for e in self.win.store.entities() if e.kind == "checking")
         self.assertEqual(cards[0].pay_from, chk.id)
         # On to step 2 (recurring) in the same window.
         self.assertTrue(top.winfo_exists())

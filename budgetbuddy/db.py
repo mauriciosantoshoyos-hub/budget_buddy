@@ -6,18 +6,17 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from budgetbuddy import APP_NAME, SCHEMA_VERSION
-from budgetbuddy.applog import append_log, ensure_private_dir, ensure_private_file
+from budgetbuddy.applog import ensure_private_dir, ensure_private_file
 from budgetbuddy.errors import BudgetError, SchemaTooNewError
 from budgetbuddy.paths import (
     BACKUP_COUNT,
     backup_path,
-    data_dir,
     db_path,
     lock_path,
 )
@@ -122,7 +121,7 @@ class InstanceLock:
 
     def acquire(self) -> None:
         ensure_private_dir(self.path.parent)
-        self._fh = open(self.path, "a+", encoding="utf-8")
+        self._fh = open(self.path, "a+", encoding="utf-8")  # noqa: SIM115 - held open for the lock's lifetime
         os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
         import fcntl
 

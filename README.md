@@ -37,8 +37,9 @@ Guix: `./start.scm` (wraps `guix shell -m manifest.scm -- python3 -m budgetbuddy
 - Month tab: dropdown and ‹/›, section tree, totals (Income / Expenses / Paid / Due / Left over), Add/Edit/Delete/Deactivate, notes, Paid/Due toggle, card auto payment = charges, yearly items only in their month, forks
 - Projections: daily simulation (income before bills, loan interest), checking and total-debt charts, overdraft warnings, payoff labels, horizon 3/6/12/24
 - GnuCash: read-only SQLite books (XML / non-SQLite / non-GnuCash files rejected with a message), scheduled-transaction templates ignored, Settings book path with Browse…, Change start month, `scripts/live_check.py`
-- Import from GnuCash wizard: step 1 accounts, then APR / due day / Pay from for cards and loans (pre-filled from the last payment in the book), step 2 recurring items from the past 12–25 months
+- Import from GnuCash wizard: step 1 accounts with their day-1 balance (unused accounts marked and skipped by Select all; accounts with transactions on day 1 — e.g. opening balances — flagged, since §6.0 leaves them out), then APR / due day / Pay from for cards and loans (pre-filled from the last payment in the book), step 2 recurring items from the past 12–25 months
 - Audit: Run Audit shows a findings panel under the Month table — Untracked, Missing, Amount drift, Balance drift, Stale, Link broken — with Add as entity, Update amount, Sync balance, Ignore/Unignore (spec scopes), Show ignored; findings clear on month change and go out of date after edits
+- `ruff check budgetbuddy tests` is clean
 - Settings tab: audit match window, tolerance (% and $), stale months; validated, saved on Enter / focus-out
 
 ## Data

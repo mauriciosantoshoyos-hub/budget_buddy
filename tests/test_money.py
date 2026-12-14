@@ -1,8 +1,15 @@
 import unittest
+from decimal import Decimal
 
 from budgetbuddy.errors import ValidationError
-from budgetbuddy.money import format_money, interest_cents, parse_apr, parse_money, parse_pct, round_cents
-from decimal import Decimal
+from budgetbuddy.money import (
+    format_money,
+    interest_cents,
+    parse_apr,
+    parse_money,
+    parse_pct,
+    round_cents,
+)
 
 
 class MoneyTests(unittest.TestCase):

@@ -4,12 +4,12 @@ from __future__ import annotations
 import calendar
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal
 
 from budgetbuddy.model import Entity, Store
 from budgetbuddy.money import format_money, interest_cents
 from budgetbuddy.months import clamp_day, parse_month
-from budgetbuddy.monthview import attach_kinds, card_charges_total
+from budgetbuddy.monthview import attach_kinds
+
 
 @dataclass
 class DayPoint:
@@ -98,8 +98,7 @@ def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=
     for m in months:
         for e in entities:
             if e.kind in ('expense','income','loan','card'):
-                try: amounts[e.id,m]=store.amount_in_effect(e.id,m) or 0
-                except Exception: amounts[e.id,m]=0
+                amounts[e.id,m]=store.amount_in_effect(e.id,m) or 0
         for e in entities:
             if e.kind=='card':
                 charges[e.id,m]=sum(amounts.get((x.id,m),0) for x in entities if x.kind=='expense' and x.pay_from==e.id and _shown(x,m))
@@ -163,7 +162,10 @@ def _group_monthly(records, kind):
         for g in groups:
             a,b=g[0],g[-1]; ay,am=map(int,a.split('-')); by,bm=map(int,b.split('-'))
             label=f'{calendar.month_abbr[am]} {ay}' if a==b else (f'{calendar.month_abbr[am]}–{calendar.month_abbr[bm]} {by}' if ay==by else f'{calendar.month_abbr[am]} {ay}–{calendar.month_abbr[bm]} {by}')
-            txt=f'{e.name} pays from {acc.name}, which has ended'
+            if kind=='override_below_auto':
+                txt=f'{e.name} payment is below its charges'
+            else:
+                txt=f'{e.name} pays from {acc.name}, which has ended'
             out.append(Warning(kind,a,b,label,txt,eid))
     return out
 
@@ -171,7 +173,7 @@ def simulate(store: Store, start_month: str, horizon: int, *, payoff: bool=True)
     start=parse_month(start_month)
     if horizon<1: raise ValueError('horizon must be positive')
     entities=[attach_kinds(store,e) for e in store.entities()]
-    points,daily,monthly,pdata,amounts,charges,payments=_simulate(store,entities,start,horizon,chart_count=horizon,collect_warnings=True)
+    points,daily,monthly,pdata,_amounts,charges,payments=_simulate(store,entities,start,horizon,chart_count=horizon,collect_warnings=True)
     sim=Simulation(start,horizon,points,[],[],{e.id:e.name for e in entities if e.kind=='checking' and any(_in_range(e,_month_at(start,i)) for i in range(horizon))})
     for (kind,eid),rows in daily.items(): sim.warnings.extend(_warnings_daily(kind,next(e for e in entities if e.id==eid),rows))
     ended={}
@@ -186,9 +188,9 @@ def simulate(store: Store, start_month: str, horizon: int, *, payoff: bool=True)
         if vals: sim.warnings.extend(_group_monthly([(e.id,e,None,vals)],'override_below_auto'))
     sim.warnings.sort(key=lambda w:(w.start,w.text))
     if payoff:
-        _,_,_,pdata,_,_,_=_simulate(store,entities,start,360)
+        _, _, _, pdata, _, _, _ = _simulate(store, entities, start, 360)
         for e in sorted((x for x in entities if x.kind in ('loan','card') and any(_in_range(x,_month_at(start,i)) for i in range(horizon))),key=lambda x:(0 if x.kind=='loan' else 1,x.name.casefold())):
-            bal=e.balance or 0; payment=payments.get((e.id,start),0)
+            bal=e.balance or 0; payment=payments.get((e.id,max(start,e.start_month)),0)
             rows=pdata[e.id]
             if e.kind=='loan' and bal<=0: text='Paid off'
             elif e.kind=='card' and bal<=0 and all(r[1]<=0 for r in rows): text='Paid in full'

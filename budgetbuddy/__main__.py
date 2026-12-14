@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import os
-import sys
 import tkinter as tk
 from tkinter import messagebox
 
 from budgetbuddy import APP_NAME
-from budgetbuddy.db import InstanceLock, LockHeld, create_new_db, newest_good_backup, open_app_db
+from budgetbuddy.db import (
+    InstanceLock,
+    LockHeld,
+    newest_good_backup,
+    open_app_db,
+)
 from budgetbuddy.errors import SchemaTooNewError
 from budgetbuddy.paths import data_dir
 from budgetbuddy.prefs import load_prefs
@@ -34,7 +38,6 @@ def main(argv: list[str] | None = None) -> int:
         _default_theme_dialog(str(exc))
         return 1
     prefs = load_prefs()
-    from pathlib import Path
 
     from budgetbuddy.paths import db_path
 
@@ -61,7 +64,7 @@ def main(argv: list[str] | None = None) -> int:
         lock.release()
         _default_theme_dialog(str(exc))
         return 1
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - any start-up failure is shown, not a traceback
         lock.release()
         _default_theme_dialog(str(exc))
         return 1

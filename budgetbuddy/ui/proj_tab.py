@@ -5,6 +5,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 
+from budgetbuddy.errors import ValidationError
 from budgetbuddy.money import format_money
 from budgetbuddy.prefs import HORIZONS, save_prefs
 from budgetbuddy.projection import simulate
@@ -69,7 +70,7 @@ class ProjPane:
         for cid in checking_series:
             try:
                 names[cid] = self.host.store.entity(cid).name
-            except Exception:
+            except ValidationError:
                 names[cid] = str(cid)
         named = {names[k]: v for k, v in checking_series.items()}
         self.chart_checking.redraw(named)

@@ -5,9 +5,9 @@ import unittest
 from pathlib import Path
 
 from budgetbuddy.db import create_new_db
+from budgetbuddy.detect import detect_recurring
 from budgetbuddy.gnucash import Book
 from budgetbuddy.model import Store
-from budgetbuddy.detect import detect_recurring
 from budgetbuddy.wizard import import_book_accounts, import_recurring
 
 

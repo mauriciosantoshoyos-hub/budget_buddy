@@ -6,7 +6,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from budgetbuddy.audit import ignore_finding, run_audit, sync_balance, unignore_finding, update_amount
+from budgetbuddy.audit import (
+    ignore_finding,
+    run_audit,
+    sync_balance,
+    unignore_finding,
+    update_amount,
+)
 from budgetbuddy.db import create_new_db
 from budgetbuddy.gnucash import Book
 from budgetbuddy.model import Store

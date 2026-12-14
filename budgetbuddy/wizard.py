@@ -24,6 +24,22 @@ def linked_account_guids(store: Store) -> set[str]:
     }
 
 
+def account_summary(book: Book, guid: str, month: str) -> dict:
+    """Step-1 row facts: day-1 balance (§6.0), whether the account was ever used,
+    and how many transactions fall on day 1 of ``month`` (left out of that balance)."""
+    y, m = month.split("-")
+    day1 = f"{y}-{m}-01"
+    used = book.conn.execute(
+        "SELECT 1 FROM splits WHERE account_guid = ? AND quantity_num != 0 LIMIT 1", (guid,)
+    ).fetchone() is not None
+    on_day1 = book.conn.execute(
+        """SELECT COUNT(DISTINCT t.guid) FROM splits s JOIN transactions t ON t.guid = s.tx_guid
+           WHERE s.account_guid = ? AND s.quantity_num != 0 AND substr(t.post_date, 1, 10) = ?""",
+        (guid, day1),
+    ).fetchone()[0]
+    return {"balance": book.balance_on(guid, month), "used": used, "day1_count": int(on_day1)}
+
+
 def debt_defaults(book: Book, guid: str, month: str) -> dict:
     """Pre-fill for a card / loan row in step 1 (§6.2), from the book.
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from budgetbuddy.errors import ValidationError
 from budgetbuddy.model import Entity, Store
 from budgetbuddy.money import format_money
 
@@ -85,7 +86,7 @@ def _kind_of(store: Store, entity_id: int | None) -> str | None:
         return None
     try:
         return store.entity(entity_id).kind
-    except Exception:
+    except ValidationError:
         return None
 
 
@@ -94,7 +95,7 @@ def _name_of(store: Store, entity_id: int | None) -> str:
         return ""
     try:
         return store.entity(entity_id).name
-    except Exception:
+    except ValidationError:
         return ""
 
 

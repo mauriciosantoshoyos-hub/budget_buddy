@@ -7,8 +7,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from budgetbuddy.errors import ValidationError
-from budgetbuddy.months import in_range, parse_month
 from budgetbuddy.money import parse_apr, parse_money, parse_pct
+from budgetbuddy.months import in_range, parse_month
 
 KINDS = ("checking", "loan", "card", "expense", "income")
 ACCOUNT_KINDS = ("checking", "loan", "card")
@@ -300,7 +300,7 @@ class Store:
         return [row_to_entity(r) for r in rows]
 
     def amount_in_effect(self, entity_id: int, month: str) -> int | None:
-        parse_month(month)
+        parse_month(month, bounded=False)
         row = self.conn.execute(
             """SELECT amount FROM amount_history
                WHERE entity_id = ? AND effective_month <= ?
@@ -638,7 +638,12 @@ class Store:
 
     def toggle_paid(self, entity_id: int, month: str) -> bool:
         """Flip Paid/Due for a bill in ``month`` (§5.3). Returns False if not toggleable."""
-        from budgetbuddy.monthview import amount_for, attach_kinds, is_bill, is_card_charge
+        from budgetbuddy.monthview import (
+            amount_for,
+            attach_kinds,
+            is_bill,
+            is_card_charge,
+        )
 
         ent = attach_kinds(self, self.entity(entity_id))
         if is_card_charge(ent) or not is_bill(ent) or not ent.is_in_range(month):
@@ -699,7 +704,7 @@ class Store:
 
         copy = dict(new)
         copy["start_month"] = selected_month
-        copy["end_month"] = fields["end_month"] if "end_month" in fields else existing.end_month
+        copy["end_month"] = fields.get("end_month", existing.end_month)
         copy.pop("id", None)
         copy_clean = self.validate_entity_fields(copy, type_row=new_type)
 
@@ -800,7 +805,7 @@ class Store:
         new_start = fields.get("start_month") or existing.start_month
         if str(new_start) >= selected_month:
             return False
-        new_end = fields["end_month"] if "end_month" in fields else existing.end_month
+        new_end = fields.get("end_month", existing.end_month)
         if new_end and str(new_end) < selected_month:
             return False
 
@@ -947,9 +952,10 @@ class Store:
                 continue
             if ent.name.strip().casefold() != folded:
                 continue
-            if _ranges_overlap(start, end, ent.start_month, ent.end_month):
-                if _shown_overlap(self, ent, start, end, name):
-                    hits.append(ent)
+            if _ranges_overlap(start, end, ent.start_month, ent.end_month) and _shown_overlap(
+                self, ent, start, end, name
+            ):
+                hits.append(ent)
         return hits
 
 

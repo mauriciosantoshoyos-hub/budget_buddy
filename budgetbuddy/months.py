@@ -14,14 +14,16 @@ FIRST_MONTH = f"{YEAR_MIN:04d}-01"
 LAST_MONTH = f"{YEAR_MAX:04d}-12"
 
 
-def parse_month(value: str) -> str:
+def parse_month(value: str, *, bounded: bool = True) -> str:
+    """Validate ``YYYY-MM``. ``bounded`` applies the §4.0d year limits, which
+    cover entered months only; the simulation may read past 2999-12 (§7)."""
     if not isinstance(value, str) or not MONTH_RE.fullmatch(value):
         raise ValidationError("Month must be YYYY-MM.")
     year = int(value[:4])
     month = int(value[5:7])
     if month < 1 or month > 12:
         raise ValidationError("Month must be YYYY-MM.")
-    if year < YEAR_MIN or year > YEAR_MAX:
+    if bounded and (year < YEAR_MIN or year > YEAR_MAX):
         raise ValidationError("Year must be 1900–2999.")
     return value
 
@@ -64,9 +66,7 @@ def in_range(month: str, start_month: str, end_month: str | None) -> bool:
         parse_month(end_month)
     if month < start_month:
         return False
-    if end_month is not None and month > end_month:
-        return False
-    return True
+    return not (end_month is not None and month > end_month)
 
 
 def surrounding_months(center: str, radius: int = 12) -> list[str]:
