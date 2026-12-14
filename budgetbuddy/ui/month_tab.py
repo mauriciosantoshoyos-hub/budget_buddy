@@ -390,9 +390,9 @@ class MonthPane:
         row = self.tree.identify_row(event.y)
         if col in ("#5", "#7"):
             return "break"  # single-click cells; a double-click does nothing extra
-        key = COLUMN_KEYS.get(col)
-        if row and key:
-            self.begin_edit(row, key)
+        if row in self._entity_ids:
+            self.tree.selection_set(row)
+            self.host.root.after_idle(self.edit)  # double-click opens the Edit dialog
         return "break"
 
     def _on_click(self, event) -> None:

@@ -314,6 +314,22 @@ class InlineGuiTests(unittest.TestCase):
         self.win.undo.undo()
         self.assertEqual(self.store.amount_in_effect(self.card.id, "2026-01"), 7000)
 
+    def test_double_click_opens_edit_dialog_not_cell_editor(self):
+        opened = []
+        self.pane.edit = lambda *_a: opened.append(self.pane._selected_entity_id())
+        iid = self.iid(self.rent.id)
+        x, y, w, h = self.pane.tree.bbox(iid, "#2")
+
+        class Ev:
+            pass
+
+        ev = Ev()
+        ev.x, ev.y = x + w // 2, y + h // 2
+        self.pane._on_double(ev)
+        self.root.update()
+        self.assertIsNone(self.pane._editor)
+        self.assertEqual(opened, [self.rent.id])
+
     def test_not_editable_cells(self):
         self.assertFalse(self.pane.begin_edit(self.iid(self.chk.id), "pay"))
         self.assertFalse(self.pane.begin_edit(self.iid(self.chk.id), "day"))
