@@ -16,8 +16,17 @@ from budgetbuddy.paths import config_dir, prefs_path
 DEFAULT_TEXT_SIZE = 11
 MIN_TEXT_SIZE = 8
 MAX_TEXT_SIZE = 32
-DEFAULT_THEME = "light"
-THEMES = ("light", "dark")
+DEFAULT_THEME = "house-light"
+LEGACY_THEMES = {"light": "house-light", "dark": "house-dark"}
+THEMES = (
+    "house-light",
+    "house-dark",
+    "nord",
+    "dusk",
+    "solarized-light",
+    "solarized-dark",
+    "high-contrast",
+)
 HORIZONS = (3, 6, 12, 24)
 DEFAULT_HORIZON = 12
 
@@ -83,8 +92,10 @@ def load_prefs(path: Path | None = None) -> dict[str, Any]:
     if "text_size" in data:
         prefs["text_size"] = clamp_text_size(data["text_size"])
     theme = data.get("theme")
-    if isinstance(theme, str) and theme.lower() in THEMES:
-        prefs["theme"] = theme.lower()
+    if isinstance(theme, str):
+        key = LEGACY_THEMES.get(theme.lower(), theme)
+        if key in THEMES:
+            prefs["theme"] = key
     horizon = data.get("horizon")
     if horizon in HORIZONS:
         prefs["horizon"] = horizon

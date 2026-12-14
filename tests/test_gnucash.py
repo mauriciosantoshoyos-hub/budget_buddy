@@ -47,6 +47,23 @@ class GnuCashTests(unittest.TestCase):
         self.path.write_text("hello", encoding="utf-8")
         with self.assertRaises(BookError) as ctx:
             Book(self.path)
+        self.assertIn("Not a SQLite book", str(ctx.exception))
+
+    def test_xml_book(self):
+        self.path.write_text('<?xml version="1.0"?><gnc-v2/>', encoding="utf-8")
+        with self.assertRaises(BookError) as ctx:
+            Book(self.path)
+        self.assertIn("This book is XML", str(ctx.exception))
+
+    def test_sqlite_not_gnucash(self):
+        import sqlite3 as _sq
+
+        c = _sq.connect(self.path)
+        c.execute("CREATE TABLE x (y)")
+        c.commit()
+        c.close()
+        with self.assertRaises(BookError) as ctx:
+            Book(self.path)
         self.assertIn("Not a GnuCash book", str(ctx.exception))
 
     def test_reads_accounts(self):

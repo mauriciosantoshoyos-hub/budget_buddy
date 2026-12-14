@@ -1,37 +1,46 @@
-"""Daily projection. Never uses the clock."""
-
+"""Deterministic day-by-day budget projections."""
 from __future__ import annotations
 
+import calendar
 from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
 
 from budgetbuddy.model import Entity, Store
-from budgetbuddy.money import interest_cents
-from budgetbuddy.months import add_months, clamp_day, last_day, parse_month
-from budgetbuddy.monthview import amount_for, attach_kinds, card_charges_total
-
+from budgetbuddy.money import format_money, interest_cents
+from budgetbuddy.months import clamp_day, parse_month
+from budgetbuddy.monthview import attach_kinds, card_charges_total
 
 @dataclass
 class DayPoint:
+    date: date
     month: str
     day: int
     checking: dict[int, int]
     debts: dict[int, int]
-
+    debt_total: int
 
 @dataclass
 class Warning:
     kind: str
-    message: str
-    month: str
-    day: int | None = None
-
+    start: str
+    end: str
+    label: str
+    text: str
+    entity_id: int | None = None
+    @property
+    def message(self) -> str:
+        return f"{self.text}, {self.label}"
 
 @dataclass
 class Payoff:
     entity_id: int
     name: str
+    kind: str
+    balance: int
+    apr: str
+    payment: int | None
     text: str
-
 
 @dataclass
 class Simulation:
@@ -40,153 +49,158 @@ class Simulation:
     points: list[DayPoint] = field(default_factory=list)
     warnings: list[Warning] = field(default_factory=list)
     payoff: list[Payoff] = field(default_factory=list)
-    ended_ids: set[int] = field(default_factory=set)
+    checking_names: dict[int, str] = field(default_factory=dict)
 
+def _in_range(e: Entity, month: str) -> bool:
+    return month >= e.start_month and (e.end_month is None or month <= e.end_month)
 
-def _months(start: str, horizon: int) -> list[str]:
-    parse_month(start)
-    out = [start]
-    for i in range(1, horizon):
-        try:
-            out.append(add_months(start, i))
-        except Exception:
-            year = int(out[-1][:4]) + (int(out[-1][5:7]) // 12)
-            month = int(out[-1][5:7]) % 12 + 1
-            if int(out[-1][5:7]) == 12:
-                year = int(out[-1][:4]) + 1
-                month = 1
-            else:
-                year = int(out[-1][:4])
-                month = int(out[-1][5:7]) + 1
-            out.append(f"{year:04d}-{month:02d}")
-    return out[:horizon]
+def _shown(e: Entity, month: str) -> bool:
+    if not _in_range(e, month): return False
+    if e.kind in ('checking','loan','card') or e.frequency != 'yearly': return True
+    return (e.due_month if e.kind=='expense' else e.deposit_month) == int(month[5:7])
 
+def _month_at(start: str, offset: int) -> str:
+    y, m = map(int, start.split('-'))
+    n = y * 12 + m - 1 + offset
+    y, m = divmod(n, 12)
+    return f'{y:04d}-{m+1:02d}'
 
-def simulate(store: Store, start_month: str, horizon: int) -> Simulation:
-    start_month = parse_month(start_month)
-    months = _months(start_month, horizon)
-    entities = [attach_kinds(store, e) for e in store.entities()]
-    checking = {e.id: (e.balance or 0) for e in entities if e.kind == "checking"}
-    debts = {e.id: (e.balance or 0) for e in entities if e.kind in ("loan", "card")}
-    sim = Simulation(start=start_month, horizon=horizon)
-    prev_due_balance = dict(debts)
+def _date_label(a: date, b: date) -> str:
+    if a == b: return f'{a:%b} {a.day}'
+    if a.year == b.year and a.month == b.month: return f'{a:%b} {a.day}–{b.day}'
+    if a.year == b.year and a.month != b.month: return f'{a:%b}–{b:%b} {b.year}'
+    return f'{a:%b %Y}–{b:%b %Y}'
 
-    def in_month(ent: Entity, month: str) -> bool:
-        return ent.is_in_range(month)
+def _warnings_daily(kind, entity, records):
+    out=[]
+    if not records: return out
+    records.sort(key=lambda x:x[0])
+    group=[records[0]]
+    for row in records[1:]:
+        if (row[0]-group[-1][0]).days == 1: group.append(row)
+        else: out.append(_daily_warning(kind,entity,group)); group=[row]
+    out.append(_daily_warning(kind,entity,group)); return out
 
-    for month in months:
-        year, mon = int(month[:4]), int(month[5:7])
-        last = last_day(year, mon)
-        charges_by_card: dict[int, int] = {}
-        for ent in entities:
-            if ent.kind == "expense" and ent.extra.get("pay_from_kind") == "card" and ent.is_shown(month):
-                amt = store.amount_in_effect(ent.id, month) or 0
-                if ent.pay_from:
-                    charges_by_card[ent.pay_from] = charges_by_card.get(ent.pay_from, 0) + amt
-        for day in range(1, last + 1):
-            if day == 1:
-                for cid, amt in charges_by_card.items():
-                    if cid in debts:
-                        debts[cid] += amt
-            for ent in entities:
-                if not in_month(ent, month):
-                    continue
-                if ent.kind == "income" and clamp_day(year, mon, ent.deposit_day or 1) == day and ent.is_shown(month):
-                    amt = store.amount_in_effect(ent.id, month) or 0
-                    if ent.deposit_to in checking:
-                        checking[ent.deposit_to] += amt
-            for ent in entities:
-                if ent.kind not in ("loan", "card") or not in_month(ent, month):
-                    continue
-                due = clamp_day(year, mon, ent.due_day or 1)
-                if due != day:
-                    continue
-                bal = debts.get(ent.id, 0)
-                if bal > 0:
-                    first = month == start_month or not any(
-                        e.id == ent.id and e.is_in_range(add_months(start_month, -1) if start_month > "1900-01" else start_month)
-                        for e in [ent]
-                    )
-                    carried = prev_due_balance.get(ent.id, bal)
-                    if ent.kind == "card":
-                        interest_on = carried if carried > 0 else 0
-                    else:
-                        interest_on = bal if bal > 0 else 0
-                    extra = interest_cents(interest_on, ent.apr or "0")
-                    debts[ent.id] = bal + extra
-                    bal = debts[ent.id]
-                payment = amount_for(store, ent, month) or 0
-                if bal < 0:
-                    payment = 0
-                else:
-                    payment = max(0, min(payment, bal))
-                if ent.pay_from in checking:
-                    checking[ent.pay_from] -= payment
-                    if checking[ent.pay_from] < 0:
-                        sim.warnings.append(
-                            Warning(
-                                kind="overdraft",
-                                message=f"{store.entity(ent.pay_from).name} below $0",
-                                month=month,
-                                day=day,
-                            )
-                        )
-                debts[ent.id] = bal - payment
-                prev_due_balance[ent.id] = debts[ent.id]
-                if ent.kind == "card" and ent.card_limit and debts[ent.id] > ent.card_limit:
-                    sim.warnings.append(
-                        Warning(
-                            kind="over_limit",
-                            message=f"{ent.name} over limit",
-                            month=month,
-                            day=day,
-                        )
-                    )
-            for ent in entities:
-                if ent.kind != "expense" or not ent.is_shown(month):
-                    continue
-                if ent.extra.get("pay_from_kind") != "checking":
-                    continue
-                if clamp_day(year, mon, ent.due_day or 1) != day:
-                    continue
-                amt = store.amount_in_effect(ent.id, month) or 0
-                if ent.pay_from in checking:
-                    checking[ent.pay_from] -= amt
-                    if checking[ent.pay_from] < 0:
-                        sim.warnings.append(
-                            Warning(
-                                kind="overdraft",
-                                message=f"{store.entity(ent.pay_from).name} below $0",
-                                month=month,
-                                day=day,
-                            )
-                        )
-            sim.points.append(
-                DayPoint(month=month, day=day, checking=dict(checking), debts=dict(debts))
-            )
+def _daily_warning(kind,e,rows):
+    a,b=rows[0][0],rows[-1][0]
+    if kind=='below_zero':
+        worst=min(x[1] for x in rows); text=f'{e.name} below $0 (lowest {format_money(worst).replace("-", "−")})'
+    else:
+        worst=max(x[1] for x in rows); text=f'{e.name} over its limit (highest {format_money(worst)})'
+    return Warning(kind,a.isoformat(),b.isoformat(),_date_label(a,b),text,e.id)
 
-    sim.payoff = _payoff(store, entities, start_month, debts)
-    return sim
+def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=False):
+    months=[_month_at(start,i) for i in range(count)]
+    checking={e.id:e.balance or 0 for e in entities if e.kind=='checking'}
+    debts={e.id:e.balance or 0 for e in entities if e.kind in ('loan','card')}
+    byid={e.id:e for e in entities}
+    amounts={}; charges={}; payments={}
+    for m in months:
+        for e in entities:
+            if e.kind in ('expense','income','loan','card'):
+                try: amounts[e.id,m]=store.amount_in_effect(e.id,m) or 0
+                except Exception: amounts[e.id,m]=0
+        for e in entities:
+            if e.kind=='card':
+                charges[e.id,m]=sum(amounts.get((x.id,m),0) for x in entities if x.kind=='expense' and x.pay_from==e.id and _shown(x,m))
+                stored=store.amount_in_effect(e.id,m)
+                payments[e.id,m]=charges[e.id,m] if stored is None else (stored or 0)
+            elif e.kind=='loan': payments[e.id,m]=amounts.get((e.id,m),0)
+    prev_due={e.id:e.balance or 0 for e in entities if e.kind in ('loan','card')}
+    points=[]; daily={}; monthly=[]; payoffdata={e.id:[] for e in entities if e.kind in ('loan','card')}
+    for mi,m in enumerate(months):
+        y,mo=map(int,m.split('-')); last=calendar.monthrange(y,mo)[1]
+        for day in range(1,last+1):
+            dt=date(y,mo,day)
+            if day==1:
+                for e in entities:
+                    if e.kind=='card' and _in_range(e,m): debts[e.id]=debts.get(e.id,0)+charges[e.id,m]
+            for e in entities:
+                if e.kind=='income' and _shown(e,m) and clamp_day(y,mo,e.deposit_day or 1)==day and e.deposit_to in checking:
+                    checking[e.deposit_to]+=amounts[e.id,m]
+            for e in entities:
+                if e.kind=='expense' and _shown(e,m) and e.extra.get('pay_from_kind')=='checking' and clamp_day(y,mo,e.due_day or 1)==day and e.pay_from in checking:
+                    checking[e.pay_from]-=amounts[e.id,m]
+            for e in entities:
+                if e.kind not in ('loan','card') or not _in_range(e,m) or clamp_day(y,mo,e.due_day or 1)!=day: continue
+                bal=debts[e.id]
+                first=(m==start or m==e.start_month)
+                if e.kind=='loan': interest=interest_cents(max(bal,0),e.apr or '0')
+                elif first:
+                    p=payments[e.id,m]
+                    interest=0 if (e.balance or 0)<=0 or p >= (e.balance or 0)+charges[e.id,m] else interest_cents(max(e.balance or 0,0),e.apr or '0')
+                else: interest=interest_cents(max(prev_due.get(e.id,0),0),e.apr or '0')
+                bal+=interest; pay=max(0,min(payments[e.id,m],bal)) if bal>0 else 0
+                if e.end_month is None or m<=e.end_month:
+                    if e.pay_from in checking: checking[e.pay_from]-=pay
+                    bal-=pay
+                debts[e.id]=bal; prev_due[e.id]=bal
+                payoffdata[e.id].append((m,bal, payments[e.id,m],interest,charges.get((e.id,m),0)))
+            for e in entities:
+                if e.kind=='card' and e.card_limit and debts.get(e.id,0)>e.card_limit:
+                    daily.setdefault(('over_limit',e.id),[]).append((dt,debts[e.id]))
+            for e in entities:
+                if e.kind=='checking' and checking[e.id]<0: daily.setdefault(('below_zero',e.id),[]).append((dt,checking[e.id]))
+            if collect_warnings:
+                for e in entities:
+                    if e.kind in ('expense','income','loan','card') and _in_range(e,m):
+                        acc=byid.get(e.pay_from if e.kind in ('expense','loan','card') else e.deposit_to)
+                        if acc and acc.end_month and m>acc.end_month:
+                            monthly.append(('ended_account',e.id,m,e,acc))
+            if mi<chart_count:
+                cd={e.id:checking[e.id] for e in entities if e.kind=='checking' and _in_range(e,m)}
+                dd={e.id:debts[e.id] for e in entities if e.kind in ('loan','card') and _in_range(e,m)}
+                points.append(DayPoint(dt,m,day,cd,dd,sum(dd.values())))
+    return points,daily,monthly,payoffdata,amounts,charges,payments
 
-
-def _payoff(store: Store, entities: list[Entity], start: str, end_balances: dict[int, int]) -> list[Payoff]:
-    out = []
-    for ent in entities:
-        if ent.kind not in ("loan", "card"):
-            continue
-        if not ent.is_in_range(start) and (ent.end_month or "2999-12") < start:
-            continue
-        bal = end_balances.get(ent.id, ent.balance or 0)
-        if bal <= 0:
-            out.append(Payoff(ent.id, ent.name, "Paid off" if ent.kind == "loan" else "Paid in full"))
-            continue
-        payment = amount_for(store, ent, start) or 0
-        monthly_int = interest_cents(max(bal, 0), ent.apr or "0")
-        charges = card_charges_total(store, ent.id, start) if ent.kind == "card" else 0
-        if ent.kind == "loan" and payment <= monthly_int:
-            out.append(Payoff(ent.id, ent.name, "Never (payment ≤ interest)"))
-        elif ent.kind == "card" and payment <= charges + monthly_int:
-            out.append(Payoff(ent.id, ent.name, "Never (payment ≤ interest)"))
-        else:
-            out.append(Payoff(ent.id, ent.name, "> 30 years"))
+def _group_monthly(records, kind):
+    out=[]
+    for eid, e, acc, vals in records:
+        vals=sorted(set(vals)); groups=[]
+        for m in vals:
+            if groups and _month_at(groups[-1][-1],1)==m: groups[-1].append(m)
+            else: groups.append([m])
+        for g in groups:
+            a,b=g[0],g[-1]; ay,am=map(int,a.split('-')); by,bm=map(int,b.split('-'))
+            label=f'{calendar.month_abbr[am]} {ay}' if a==b else (f'{calendar.month_abbr[am]}–{calendar.month_abbr[bm]} {by}' if ay==by else f'{calendar.month_abbr[am]} {ay}–{calendar.month_abbr[bm]} {by}')
+            txt=f'{e.name} pays from {acc.name}, which has ended'
+            out.append(Warning(kind,a,b,label,txt,eid))
     return out
+
+def simulate(store: Store, start_month: str, horizon: int, *, payoff: bool=True) -> Simulation:
+    start=parse_month(start_month)
+    if horizon<1: raise ValueError('horizon must be positive')
+    entities=[attach_kinds(store,e) for e in store.entities()]
+    points,daily,monthly,pdata,amounts,charges,payments=_simulate(store,entities,start,horizon,chart_count=horizon,collect_warnings=True)
+    sim=Simulation(start,horizon,points,[],[],{e.id:e.name for e in entities if e.kind=='checking' and any(_in_range(e,_month_at(start,i)) for i in range(horizon))})
+    for (kind,eid),rows in daily.items(): sim.warnings.extend(_warnings_daily(kind,next(e for e in entities if e.id==eid),rows))
+    ended={}
+    for kind,eid,m,e,acc in monthly: ended.setdefault((eid,acc.id),[e,acc,[]])[2].append(m)
+    sim.warnings.extend(_group_monthly([(eid,*v) for (eid,_),v in ended.items()],'ended_account'))
+    for e in entities:
+        if e.kind!='card': continue
+        vals=[]
+        for i in range(horizon):
+            m=_month_at(start,i)
+            if _in_range(e,m) and (not e.end_month or m<=e.end_month) and store.amount_in_effect(e.id,m) is not None and charges.get((e.id,m),0)>store.amount_in_effect(e.id,m): vals.append(m)
+        if vals: sim.warnings.extend(_group_monthly([(e.id,e,None,vals)],'override_below_auto'))
+    sim.warnings.sort(key=lambda w:(w.start,w.text))
+    if payoff:
+        _,_,_,pdata,_,_,_=_simulate(store,entities,start,360)
+        for e in sorted((x for x in entities if x.kind in ('loan','card') and any(_in_range(x,_month_at(start,i)) for i in range(horizon))),key=lambda x:(0 if x.kind=='loan' else 1,x.name.casefold())):
+            bal=e.balance or 0; payment=payments.get((e.id,start),0)
+            rows=pdata[e.id]
+            if e.kind=='loan' and bal<=0: text='Paid off'
+            elif e.kind=='card' and bal<=0 and all(r[1]<=0 for r in rows): text='Paid in full'
+            else:
+                positive=bal>0
+                reached=None
+                for m,b,*_ in rows:
+                    if b<=0 and (e.kind!='card' or bal>0 or positive): reached=m; break
+                    if b>0: positive=True
+                if reached and (not e.end_month or reached<=e.end_month): text=reached
+                elif e.end_month and e.end_month<=_month_at(start,359): text=f'Ended {e.end_month}'
+                elif rows and all(r[2] <= (r[3] if e.kind=='loan' else r[3]+r[4]) for r in rows): text='Never (payment ≤ interest)'
+                else: text='> 30 years'
+            sim.payoff.append(Payoff(e.id,e.name,e.kind,bal,e.apr or '0',payment,text))
+    return sim

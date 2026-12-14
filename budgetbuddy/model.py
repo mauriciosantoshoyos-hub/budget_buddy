@@ -509,7 +509,9 @@ class Store:
 
     def update_entity(self, entity_id: int, fields: dict[str, Any], *, selected_month: str) -> Entity:
         existing = self.entity(entity_id)
-        fields = dict(fields)
+        # Fields the caller didn't pass keep their stored values (a partial
+        # save must never wipe notes, the book link or the match rule).
+        fields = {**entity_fields(existing), **fields}
         fields["id"] = entity_id
         type_id = int(fields.get("type_id", existing.type_id))
         type_row = self.type_by_id(type_id)
@@ -538,7 +540,8 @@ class Store:
         if existing.kind in ("expense", "income", "loan", "card") and "amount" in fields:
             amount = fields.get("amount")
             if existing.kind == "card" and amount in (None, ""):
-                pass
+                if fields.get("reset_to_auto"):
+                    self.set_amount(entity_id, selected_month, None)
             else:
                 if isinstance(amount, int):
                     cents = amount
@@ -548,8 +551,27 @@ class Store:
                     cents = parse_money(str(amount), allow_negative=False)
                 self.set_amount(entity_id, selected_month, cents)
         self._save_rule(entity_id, fields, type_row.kind, cleaned.get("gnucash_account"))
+        if existing.kind == "expense":
+            self._bill_status_follows_pay_from(entity_id, existing.pay_from, cleaned["pay_from"])
         self.conn.commit()
         return self.entity(entity_id)
+
+    def _bill_status_follows_pay_from(
+        self, entity_id: int, old_pay: int | None, new_pay: int | None, *, from_month: str | None = None
+    ) -> None:
+        """§4.0c: a bill that becomes a card charge loses its status; the reverse becomes Due."""
+        old_card = _kind_of_id(self, old_pay) == "card"
+        new_card = _kind_of_id(self, new_pay) == "card"
+        if old_card == new_card:
+            return
+        where = "entity_id = ?" + (" AND month >= ?" if from_month else "")
+        args: tuple[Any, ...] = (entity_id, from_month) if from_month else (entity_id,)
+        if new_card:
+            self.conn.execute(f"UPDATE month_entries SET paid = NULL WHERE {where}", args)
+        else:
+            self.conn.execute(
+                f"UPDATE month_entries SET paid = 0 WHERE paid IS NULL AND {where}", args
+            )
 
     def _check_dependents(self, existing: Entity, cleaned: dict[str, Any]) -> None:
         if existing.kind not in ("checking", "card"):
@@ -586,7 +608,63 @@ class Store:
         self.conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
         self.conn.commit()
 
+    def save_notes(self, entity_id: int, month: str, this_month: str, always: str) -> None:
+        """Save both Notes fields (§5.2a) in one transaction.
+
+        A new month entry for a bill starts as Due (card charges: no status),
+        so writing a note never changes Paid/Due.
+        """
+        from budgetbuddy.monthview import attach_kinds, is_bill, is_card_charge
+
+        ent = attach_kinds(self, self.entity(entity_id))
+        this_month = this_month.rstrip()
+        always = always.rstrip()
+        row = self.conn.execute(
+            "SELECT paid FROM month_entries WHERE entity_id = ? AND month = ?", (entity_id, month)
+        ).fetchone()
+        if row is not None:
+            self.conn.execute(
+                "UPDATE month_entries SET note = ? WHERE entity_id = ? AND month = ?",
+                (this_month or None, entity_id, month),
+            )
+        elif this_month:
+            paid = 0 if is_bill(ent) and not is_card_charge(ent) else None
+            self.conn.execute(
+                "INSERT INTO month_entries (entity_id, month, paid, note) VALUES (?, ?, ?, ?)",
+                (entity_id, month, paid, this_month),
+            )
+        self.conn.execute("UPDATE entities SET notes = ? WHERE id = ?", (always or None, entity_id))
+        self.conn.commit()
+
+    def toggle_paid(self, entity_id: int, month: str) -> bool:
+        """Flip Paid/Due for a bill in ``month`` (§5.3). Returns False if not toggleable."""
+        from budgetbuddy.monthview import amount_for, attach_kinds, is_bill, is_card_charge
+
+        ent = attach_kinds(self, self.entity(entity_id))
+        if is_card_charge(ent) or not is_bill(ent) or not ent.is_in_range(month):
+            return False
+        if not amount_for(self, ent, month):
+            return False
+        row = self.conn.execute(
+            "SELECT paid FROM month_entries WHERE entity_id = ? AND month = ?", (entity_id, month)
+        ).fetchone()
+        new = 0 if row is not None and row["paid"] == 1 else 1
+        self.conn.execute(
+            """INSERT INTO month_entries (entity_id, month, paid, note) VALUES (?, ?, ?, NULL)
+               ON CONFLICT(entity_id, month) DO UPDATE SET paid = excluded.paid""",
+            (entity_id, month, new),
+        )
+        self.conn.commit()
+        return True
+
     def fork_entity(self, entity_id: int, selected_month: str, fields: dict[str, Any]) -> Entity:
+        """Past-months "From <month> on" (§4.0c). One transaction; caller records undo.
+
+        The old entity ends the month before ``selected_month``; a copy starts
+        at ``selected_month`` with the edited fields. Non-forking fields apply
+        to both; amounts, month entries and month-scoped ignores from the
+        selected month on move to the copy.
+        """
         from budgetbuddy.months import month_before
 
         existing = self.entity(entity_id)
@@ -594,30 +672,160 @@ class Store:
             raise ValidationError("Only expenses and income can fork.")
         if existing.start_month >= selected_month:
             return self.update_entity(entity_id, fields, selected_month=selected_month)
-        snap = self.snapshot_entity(entity_id)
-        old_end = month_before(selected_month)
-        self.conn.execute(
-            "UPDATE entities SET end_month = ? WHERE id = ?",
-            (old_end, entity_id),
-        )
-        fields = dict(fields)
-        fields["start_month"] = selected_month
-        if existing.end_month:
-            fields.setdefault("end_month", existing.end_month)
-        copy = self.add_entity(fields)
-        self.conn.execute(
-            """UPDATE amount_history SET entity_id = ?
-               WHERE entity_id = ? AND effective_month >= ? AND entity_id != ?""",
-            (copy.id, entity_id, selected_month, copy.id),
-        )
-        self.conn.execute(
-            """UPDATE month_entries SET entity_id = ?
-               WHERE entity_id = ? AND month >= ?""",
-            (copy.id, entity_id, selected_month),
-        )
-        self.conn.commit()
-        _ = snap
-        return copy
+        base = entity_fields(existing)
+        new = {**base, **fields}
+        old_type = self.type_by_id(existing.type_id)
+        new_type = self.type_by_id(int(new.get("type_id") or existing.type_id))
+        if new_type.kind != existing.kind:
+            raise ValidationError("Type can only change within the same kind.")
+
+        # Old entity: keeps its forking fields, takes the non-forking ones.
+        old = dict(base)
+        for key in ("name", "notes", "category", "gnucash_account", "deposit_to"):
+            if key in fields:
+                old[key] = fields[key]
+        if (
+            "pay_from" in fields
+            and _kind_of_id(self, existing.pay_from) == "checking"
+            and _kind_of_id(self, _int_or_none(fields["pay_from"])) == "checking"
+        ):
+            old["pay_from"] = fields["pay_from"]
+        req_start = fields.get("start_month")
+        if req_start and str(req_start) < selected_month:
+            old["start_month"] = req_start
+        old["end_month"] = month_before(selected_month)
+        old["id"] = entity_id
+        old_clean = self.validate_entity_fields(old, type_row=old_type)
+
+        copy = dict(new)
+        copy["start_month"] = selected_month
+        copy["end_month"] = fields["end_month"] if "end_month" in fields else existing.end_month
+        copy.pop("id", None)
+        copy_clean = self.validate_entity_fields(copy, type_row=new_type)
+
+        in_effect = self.amount_in_effect(entity_id, selected_month)
+        edited = fields.get("amount")
+        if edited in (None, ""):
+            edited_cents = None
+        elif isinstance(edited, int):
+            edited_cents = edited
+        else:
+            edited_cents = parse_money(str(edited), allow_negative=False)
+
+        try:
+            assignments = ", ".join(f"{c} = ?" for c in old_clean)
+            self.conn.execute(
+                f"UPDATE entities SET {assignments} WHERE id = ?",
+                [old_clean[c] for c in old_clean] + [entity_id],
+            )
+            if old_clean["start_month"] < existing.start_month:
+                self._move_first_amount_back(entity_id, old_clean["start_month"])
+            cols = list(copy_clean.keys())
+            cur = self.conn.execute(
+                f"INSERT INTO entities ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                [copy_clean[c] for c in cols],
+            )
+            copy_id = int(cur.lastrowid or 0)
+            # Amounts: rows at/after the selected month move; otherwise copy
+            # the amount in effect there. An edited amount wins at that month.
+            self.conn.execute(
+                """UPDATE amount_history SET entity_id = ?
+                   WHERE entity_id = ? AND effective_month >= ?""",
+                (copy_id, entity_id, selected_month),
+            )
+            has_row = self.conn.execute(
+                "SELECT 1 FROM amount_history WHERE entity_id = ? AND effective_month = ?",
+                (copy_id, selected_month),
+            ).fetchone()
+            if not has_row:
+                self.set_amount(copy_id, selected_month, in_effect, always_write=True)
+            if edited_cents is not None:
+                self.set_amount(copy_id, selected_month, edited_cents, always_write=True)
+            # Match rule: the save's rule if given, else the old one copied.
+            self._save_rule(entity_id, fields, existing.kind, old_clean.get("gnucash_account"))
+            rule = self.conn.execute(
+                "SELECT description_contains, tolerance_pct, tolerance_abs FROM rules WHERE entity_id = ?",
+                (entity_id,),
+            ).fetchone()
+            if rule is not None:
+                self.conn.execute(
+                    """INSERT INTO rules (entity_id, description_contains, tolerance_pct, tolerance_abs)
+                       VALUES (?, ?, ?, ?)""",
+                    (copy_id, rule[0], rule[1], rule[2]),
+                )
+            self.conn.execute(
+                "UPDATE month_entries SET entity_id = ? WHERE entity_id = ? AND month >= ?",
+                (copy_id, entity_id, selected_month),
+            )
+            if existing.kind == "expense":
+                self._bill_status_follows_pay_from(copy_id, existing.pay_from, copy_clean["pay_from"])
+            self.conn.execute(
+                """UPDATE ignored SET entity_id = ?
+                   WHERE entity_id = ? AND month >= ?
+                     AND finding_type IN ('missing', 'amount_drift', 'stale')""",
+                (copy_id, entity_id, selected_month),
+            )
+            self.conn.execute(
+                """INSERT INTO ignored (finding_type, entity_id, description, book_account, month)
+                   SELECT finding_type, ?, description, book_account, month FROM ignored
+                   WHERE entity_id = ? AND finding_type = 'link_broken'""",
+                (copy_id, entity_id),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return self.entity(copy_id)
+
+    def _move_first_amount_back(self, entity_id: int, new_start: str) -> None:
+        earliest = self.conn.execute(
+            """SELECT effective_month FROM amount_history
+               WHERE entity_id = ? ORDER BY effective_month LIMIT 1""",
+            (entity_id,),
+        ).fetchone()
+        if earliest is not None and earliest[0] > new_start:
+            self.conn.execute(
+                """UPDATE amount_history SET effective_month = ?
+                   WHERE entity_id = ? AND effective_month = ?""",
+                (new_start, entity_id, earliest[0]),
+            )
+
+    def fork_needed(self, entity_id: int, fields: dict[str, Any], selected_month: str) -> bool:
+        """Should saving ``fields`` ask the past-months question (§4.0c)?"""
+        existing = self.entity(entity_id)
+        if existing.kind not in ("expense", "income"):
+            return False
+        if existing.start_month >= selected_month:
+            return False
+        new_start = fields.get("start_month") or existing.start_month
+        if str(new_start) >= selected_month:
+            return False
+        new_end = fields["end_month"] if "end_month" in fields else existing.end_month
+        if new_end and str(new_end) < selected_month:
+            return False
+
+        def changed(key: str) -> bool:
+            if key not in fields:
+                return False
+            return _int_or_none(fields[key]) != getattr(existing, key)
+
+        if existing.kind == "expense":
+            if "pay_from" in fields:
+                old_k = _kind_of_id(self, existing.pay_from)
+                new_id = _int_or_none(fields["pay_from"])
+                new_k = _kind_of_id(self, new_id)
+                if new_id != existing.pay_from and "card" in (old_k, new_k):
+                    return True
+            if changed("due_day") or changed("due_month"):
+                return True
+        else:
+            if changed("deposit_day") or changed("deposit_month"):
+                return True
+        if "type_id" in fields and fields["type_id"] not in (None, ""):
+            new_type = self.type_by_id(int(fields["type_id"]))
+            if new_type.frequency != existing.frequency:
+                return True
+        return False
 
     def snapshot_entity(self, entity_id: int) -> dict[str, Any]:
         ent = dict(
@@ -754,3 +962,35 @@ def _ranges_overlap(a0: str, a1: str | None, b0: str, b1: str | None) -> bool:
 def _shown_overlap(store: Store, other: Entity, start: str, end: str | None, name: str) -> bool:
     # Conservative: if both can be shown in some common month.
     return True
+
+
+ENTITY_FIELD_NAMES = (
+    "type_id", "name", "start_month", "end_month", "notes", "gnucash_account",
+    "balance", "balance_as_of", "apr", "card_limit", "due_day", "due_month",
+    "deposit_day", "deposit_month", "pay_from", "deposit_to", "category", "target_month",
+)
+
+
+def entity_fields(ent: Entity) -> dict[str, Any]:
+    """Every stored field of ``ent`` as a fields dict for add/update/fork."""
+    return {key: getattr(ent, key) for key in ENTITY_FIELD_NAMES}
+
+
+def _int_or_none(value: Any) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _kind_of_id(store: Store, entity_id: int | None) -> str | None:
+    if entity_id is None:
+        return None
+    row = store.conn.execute(
+        """SELECT t.kind FROM entities e JOIN entity_types t ON t.id = e.type_id
+           WHERE e.id = ?""",
+        (entity_id,),
+    ).fetchone()
+    return row[0] if row else None

@@ -10,6 +10,8 @@ from budgetbuddy.model import Store
 from budgetbuddy.money import format_money
 from budgetbuddy.months import LAST_MONTH, FIRST_MONTH, add_months, parse_month, surrounding_months
 from budgetbuddy.monthview import SECTION_TITLES, SECTIONS, build_month
+from budgetbuddy.ui.audit_panel import AuditPanel
+from budgetbuddy.ui.dialogs import table_with_scroll
 from budgetbuddy.ui.entity_dialog import (
     deactivate_dialog,
     entity_dialog,
@@ -27,19 +29,26 @@ class MonthPane:
         self.refresh()
 
     def _build(self) -> None:
-        top = ttk.Frame(self.tab)
-        top.pack(fill="x")
-        ttk.Button(top, text="‹", width=3, command=lambda: self._step(-1)).pack(side="left")
+        tab = self.tab
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(1, weight=1)
+        top = ttk.Frame(tab)
+        top.grid(row=0, column=0, sticky="ew")
+        btn_prev = ttk.Button(top, text="‹", width=3, command=lambda: self._step(-1))
+        btn_prev.pack(side="left")
         self.month_var = tk.StringVar(value=self.host.selected_month or "")
         self.month_combo = ttk.Combobox(top, textvariable=self.month_var, width=10, state="readonly")
         self.month_combo.pack(side="left", padx=4)
         self.month_combo.bind("<<ComboboxSelected>>", lambda e: self._set_month(self.month_var.get()))
-        ttk.Button(top, text="›", width=3, command=lambda: self._step(1)).pack(side="left")
+        btn_next = ttk.Button(top, text="›", width=3, command=lambda: self._step(1))
+        btn_next.pack(side="left")
         self.totals_var = tk.StringVar(value="")
         ttk.Label(top, textvariable=self.totals_var).pack(side="left", padx=16)
 
         cols = ("name", "amount", "pay", "day", "status", "detail", "notes")
-        self.tree = ttk.Treeview(self.tab, columns=cols, show="tree headings", selectmode="browse")
+        # Table on top, audit findings below (shown after Run Audit).
+        self.split = ttk.PanedWindow(tab, orient=tk.VERTICAL)
+        holder, self.tree = table_with_scroll(self.split, columns=cols, show="tree headings", selectmode="browse")
         self.tree.heading("name", text="Name")
         self.tree.heading("amount", text="Amount / Balance")
         self.tree.heading("pay", text="Pay from / to")
@@ -48,13 +57,13 @@ class MonthPane:
         self.tree.heading("detail", text="Detail")
         self.tree.heading("notes", text="Notes")
         self.tree.column("#0", width=24, stretch=False)
-        scroll = ttk.Scrollbar(self.tab, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(side="left", fill="both", expand=True, pady=8)
-        scroll.pack(side="left", fill="y", pady=8)
+        self.split.grid(row=1, column=0, sticky="nsew", pady=8)
+        self.split.add(holder, weight=3)
+        self.audit = AuditPanel(self.host, self.split, self.refresh)
+        self.audit.frame.bind("<<AuditHide>>", self._hide_audit)
 
-        btns = ttk.Frame(self.tab)
-        btns.pack(fill="x")
+        btns = ttk.Frame(tab)
+        btns.grid(row=2, column=0, sticky="ew")
         self.btn_add = ttk.Button(btns, text="+ Add", command=self.add)
         self.btn_add.pack(side="left")
         self.btn_edit = ttk.Button(btns, text="Edit", command=self.edit)
@@ -63,9 +72,23 @@ class MonthPane:
         self.btn_del.pack(side="left")
         self.btn_deact = ttk.Button(btns, text="Deactivate…", command=self.deactivate)
         self.btn_deact.pack(side="left", padx=4)
-        ttk.Button(btns, text="Run Audit", command=self.run_audit).pack(side="left", padx=8)
-        ttk.Button(btns, text="Expand all", command=self.expand_all).pack(side="right")
-        ttk.Button(btns, text="Collapse all", command=self.collapse_all).pack(side="right", padx=4)
+        self.btn_audit = ttk.Button(btns, text="Run Audit", command=self.run_audit)
+        self.btn_audit.pack(side="left", padx=8)
+        self.btn_expand = ttk.Button(btns, text="Expand all", command=self.expand_all)
+        self.btn_expand.pack(side="right")
+        self.btn_collapse = ttk.Button(btns, text="Collapse all", command=self.collapse_all)
+        self.btn_collapse.pack(side="right", padx=4)
+        tips = self.host.tooltips
+        tips.attach(btn_prev, "Previous month (Alt+Left)")
+        tips.attach(btn_next, "Next month (Alt+Right)")
+        tips.attach(self.month_combo, "Selected month")
+        tips.attach(self.btn_add, "Add entity (Ctrl+N)")
+        tips.attach(self.btn_edit, "Edit selected entity (Enter)")
+        tips.attach(self.btn_del, "Delete selected entity (Delete)")
+        tips.attach(self.btn_deact, "Deactivate from a month onward")
+        tips.attach(self.btn_audit, "Compare this month to the GnuCash book")
+        tips.attach(self.btn_expand, "Expand all sections")
+        tips.attach(self.btn_collapse, "Collapse all sections")
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._sync_buttons())
         self.tree.bind("<Double-1>", self._on_double)
         self.tree.bind("<Button-1>", self._on_click, add="+")
@@ -114,6 +137,8 @@ class MonthPane:
         }
         tree.delete(*tree.get_children())
         self._entity_ids.clear()
+        if hasattr(self, "audit"):
+            self.audit.data_changed(self.host.selected_month)
         if not self.host.selected_month:
             return
         data = build_month(self.host.store, self.host.selected_month)
@@ -164,9 +189,58 @@ class MonthPane:
                     tags=("due",) if row.status == "● Due" else (),
                 )
                 self._entity_ids[child] = row.entity.id
+        self._fit_columns()
         self._sync_buttons()
         if getattr(self.host, "proj_pane", None):
             self.host.proj_pane.refresh()
+
+    def _fit_columns(self) -> None:
+        from tkinter import font as tkfont
+
+        tree = self.tree
+        style = ttk.Style(tree)
+
+        def font_of(style_name: str) -> tkfont.Font:
+            spec = style.lookup(style_name, "font") or "TkDefaultFont"
+            try:
+                return tkfont.nametofont(spec)
+            except tk.TclError:
+                return tkfont.Font(root=tree, font=spec)
+
+        measure = font_of("Treeview").measure
+        measure_head = font_of("Treeview.Heading").measure
+        caps = {
+            "name": 240,
+            "amount": 130,
+            "pay": 140,
+            "day": 48,
+            "status": 88,
+            "detail": 320,
+            "notes": 56,
+        }
+        mins = {
+            "name": 120,
+            "amount": 110,
+            "pay": 80,
+            "day": 40,
+            "status": 64,
+            "detail": 80,
+            "notes": 52,
+        }
+
+        def walk(parent: str = ""):
+            for iid in tree.get_children(parent):
+                yield iid
+                yield from walk(iid)
+
+        for key in tree["columns"]:
+            values = [str(tree.set(iid, key)) for iid in walk()]
+            width = max(mins.get(key, 70), max((measure(v) for v in values), default=0) + 24)
+            width = min(caps.get(key, 240), width)
+            # Never clip the heading itself.
+            width = max(width, measure_head(str(tree.heading(key, "text"))) + 24)
+            tree.column(key, width=width, minwidth=mins.get(key, 48), stretch=False)
+        tree.column("#0", width=24, stretch=False)
 
     def _selected_entity_id(self) -> int | None:
         sel = self.tree.selection()
@@ -180,51 +254,57 @@ class MonthPane:
         for btn in (self.btn_edit, self.btn_del, self.btn_deact):
             btn.state(state)
 
+    def _undoable(self):
+        """Context manager: one undo step if the block changes data (§5.2)."""
+        return self.host.undo.action(self.host.store.conn)
+
     def add(self) -> None:
-        tid = pick_type(self.host.root, self.host.store)
+        tid = pick_type(self.host.root, self.host.store, self.host.appearance)
         if tid is None:
             return
-        entity_dialog(
-            self.host.root,
-            self.host.store,
-            self.host.appearance,
-            month=self.host.selected_month,
-            type_id=tid,
-            on_save=self.refresh,
-        )
+        with self._undoable():
+            entity_dialog(
+                self.host.root,
+                self.host.store,
+                self.host.appearance,
+                month=self.host.selected_month,
+                type_id=tid,
+                on_save=self.refresh,
+            )
 
     def edit(self, _event=None):
         eid = self._selected_entity_id()
         if eid is None:
             return "break"
         ent = self.host.store.entity(eid)
-        entity_dialog(
-            self.host.root,
-            self.host.store,
-            self.host.appearance,
-            month=self.host.selected_month,
-            entity=ent,
-            on_save=self.refresh,
-        )
+        with self._undoable():
+            entity_dialog(
+                self.host.root,
+                self.host.store,
+                self.host.appearance,
+                month=self.host.selected_month,
+                entity=ent,
+                on_save=self.refresh,
+            )
         return "break"
 
     def delete(self, _event=None):
         eid = self._selected_entity_id()
         if eid is None:
             return "break"
-        if not messagebox.askokcancel(
-            "Delete",
-            "Removes it from every month. To stop it from now on, use Deactivate.",
-            parent=self.host.root,
-        ):
+        ent = self.host.store.entity(eid)
+        deps = self.host.store.dependents(eid)
+        msg = f"Delete {ent.name}? It's removed from every month. To stop it from now on, use Deactivate."
+        if deps:
+            msg += "\n\nStill used by: " + ", ".join(d.name for d in deps)
+        if not messagebox.askokcancel("Delete", msg, parent=self.host.root):
             return "break"
-        snap = self.host.store.snapshot_entity(eid)
         try:
-            self.host.store.delete_entity(eid)
+            with self._undoable():
+                self.host.store.delete_entity(eid)
         except ValidationError as exc:
             messagebox.showerror("BudgetBuddy", str(exc), parent=self.host.root)
             return "break"
-        self.host.undo.push(lambda: self.host.store.restore_snapshot(snap))
         self.refresh()
         return "break"
 
@@ -233,60 +313,40 @@ class MonthPane:
         if eid is None:
             return
         ent = self.host.store.entity(eid)
-        deactivate_dialog(
-            self.host.root,
-            self.host.store,
-            ent,
-            self.host.selected_month,
-            self.host.appearance,
-            self.refresh,
-        )
+        with self._undoable():
+            deactivate_dialog(
+                self.host.root,
+                self.host.store,
+                ent,
+                self.host.selected_month,
+                self.host.appearance,
+                self.refresh,
+            )
 
     def notes(self, _event=None):
         eid = self._selected_entity_id()
         if eid is None:
             return "break"
         ent = self.host.store.entity(eid)
-        notes_dialog(
-            self.host.root,
-            self.host.store,
-            ent,
-            self.host.selected_month,
-            self.host.appearance,
-            self.refresh,
-        )
+        with self._undoable():
+            notes_dialog(
+                self.host.root,
+                self.host.store,
+                ent,
+                self.host.selected_month,
+                self.host.appearance,
+                self.refresh,
+            )
         return "break"
 
     def toggle_status(self, _event=None):
         eid = self._selected_entity_id()
         if eid is None:
             return "break"
-        ent = self.host.store.entity(eid)
-        month = self.host.selected_month
-        from budgetbuddy.monthview import attach_kinds, is_bill, is_card_charge, amount_for
-
-        attach_kinds(self.host.store, ent)
-
-        if is_card_charge(ent) or not is_bill(ent):
-            return "break"
-        amt = amount_for(self.host.store, ent, month)
-        if amt == 0:
-            return "break"
-        row = self.host.store.conn.execute(
-            "SELECT paid, note FROM month_entries WHERE entity_id = ? AND month = ?",
-            (eid, month),
-        ).fetchone()
-        paid = 0 if row is None or row["paid"] in (None, 0) else 1
-        new = 0 if paid == 1 else 1
-        note = row["note"] if row else None
-        self.host.store.conn.execute(
-            """INSERT INTO month_entries (entity_id, month, paid, note)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT(entity_id, month) DO UPDATE SET paid = excluded.paid""",
-            (eid, month, new, note),
-        )
-        self.host.store.conn.commit()
-        self.refresh()
+        with self._undoable():
+            changed = self.host.store.toggle_paid(eid, self.host.selected_month)
+        if changed:
+            self.refresh()
         return "break"
 
     def expand_all(self) -> None:
@@ -310,38 +370,31 @@ class MonthPane:
             return
         self.tree.selection_set(row)
         if col == "#5":
-            self.toggle_status()
+            self.host.root.after_idle(self.toggle_status)
         elif col == "#7":
-            self.notes()
+            self.host.root.after_idle(self.notes)
 
     def _inline_amount(self, _event=None):
         return "break"
 
     def run_audit(self) -> None:
-        from tkinter import messagebox
+        """Audit the selected month; findings show in the panel below the table (§6.4)."""
+        self._show_audit()
+        self.audit.run()
 
-        from budgetbuddy.audit import run_audit
-        from budgetbuddy.errors import BookError
-        from budgetbuddy.gnucash import Book
+    def _show_audit(self) -> None:
+        if str(self.audit.frame) not in self.split.panes():
+            self.split.add(self.audit.frame, weight=1)
 
-        path = self.host.store.settings().get("gnucash_book") or ""
-        book = None
-        if path:
-            try:
-                book = Book(path)
-            except BookError as exc:
-                messagebox.showerror("BudgetBuddy", str(exc), parent=self.host.root)
+    def _hide_audit(self, _event=None) -> None:
+        if str(self.audit.frame) in self.split.panes():
+            self.split.forget(self.audit.frame)
+
+    def edit_entity(self, entity_id: int) -> None:
+        """Select ``entity_id`` in the table (if shown) and open Edit."""
+        for iid, eid in self._entity_ids.items():
+            if eid == entity_id and self.tree.exists(iid):
+                self.tree.selection_set(iid)
+                self.tree.see(iid)
+                self.edit()
                 return
-        try:
-            findings = run_audit(self.host.store, self.host.selected_month, book)
-        finally:
-            if book is not None:
-                book.close()
-        if not findings:
-            messagebox.showinfo("BudgetBuddy", "No findings.", parent=self.host.root)
-            return
-        messagebox.showinfo(
-            "BudgetBuddy",
-            "\n".join(f"{f.finding_type}: {f.message}" for f in findings),
-            parent=self.host.root,
-        )

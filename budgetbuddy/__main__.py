@@ -13,6 +13,7 @@ from budgetbuddy.errors import SchemaTooNewError
 from budgetbuddy.paths import data_dir
 from budgetbuddy.prefs import load_prefs
 from budgetbuddy.ui.main import run_app
+from tkui import ensure_dpi_awareness
 
 
 def _default_theme_dialog(message: str) -> None:
@@ -24,6 +25,7 @@ def _default_theme_dialog(message: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
+    ensure_dpi_awareness()
     data_dir().mkdir(parents=True, exist_ok=True)
     lock = InstanceLock()
     try:

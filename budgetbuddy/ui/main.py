@@ -6,7 +6,7 @@ import os
 import sqlite3
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from budgetbuddy import APP_NAME, SCHEMA_VERSION
 from budgetbuddy.applog import log_exception
@@ -23,23 +23,26 @@ from budgetbuddy.db import (
     rotate_backups,
 )
 from budgetbuddy.errors import BudgetError, ValidationError
+from budgetbuddy.money import format_money
 from budgetbuddy.importdata import validated_dump
 from budgetbuddy.model import Store
 from budgetbuddy.prefs import save_prefs
 from budgetbuddy.ui.appearance import Appearance
 from budgetbuddy.ui.dialogs import (
-    Tooltip,
     confirm_import,
     first_run_month,
     pick_export_path,
     pick_import_path,
     restore_backup_dialog,
     shortcuts_text,
+    text_with_scroll,
     types_dialog,
 )
 from budgetbuddy.ui.month_tab import MonthPane
 from budgetbuddy.ui.proj_tab import ProjPane
+from budgetbuddy.ui.wizard import import_from_gnucash
 from budgetbuddy.undo import UndoStack
+from tkui import FontSizeButtons, ThemeManager, ThemeSelector, TooltipManager, ensure_dpi_awareness, header_bar
 
 
 def _focus_is_entry(widget: tk.Misc | None) -> bool:
@@ -57,7 +60,13 @@ class MainWindow:
         self.lock = lock
         self.store = Store(conn)
         self.undo = UndoStack()
-        self.appearance = Appearance(root, text_size=prefs["text_size"], theme=prefs["theme"])
+        theme = prefs.get("theme") or "house-light"
+        try:
+            self.manager = ThemeManager(root, theme=theme, size=11)
+        except KeyError:
+            self.manager = ThemeManager(root, theme="house-light", size=11)
+        self.appearance = Appearance(self.manager)
+        self.tooltips = TooltipManager(root)
         self.selected_month = prefs.get("last_viewed_month")
         self._building = True
         self._build()
@@ -67,26 +76,23 @@ class MainWindow:
     def _build(self) -> None:
         self.root.title(APP_NAME)
         self.root.minsize(800, 560)
-        chrome = ttk.Frame(self.root, padding=(8, 6))
-        chrome.pack(fill="x")
-        self.theme_var = tk.StringVar(value=self.appearance.theme)
-        ttk.Radiobutton(chrome, text="Light", value="light", variable=self.theme_var, command=self._on_theme).pack(side="left")
-        ttk.Radiobutton(chrome, text="Dark", value="dark", variable=self.theme_var, command=self._on_theme).pack(side="left", padx=(0, 12))
-        self.btn_minus = ttk.Button(chrome, text="A−", command=lambda: self._bump_text(-1), width=3)
-        self.btn_minus.pack(side="left")
-        self.btn_plus = ttk.Button(chrome, text="A+", command=lambda: self._bump_text(1), width=3)
-        self.btn_plus.pack(side="left", padx=4)
-        self.btn_reset = ttk.Button(chrome, text="Reset", command=self._reset_text)
-        self.btn_reset.pack(side="left")
-        Tooltip(self.btn_minus, "Smaller text (Ctrl+−)", self.appearance)
-        Tooltip(self.btn_plus, "Larger text (Ctrl++)", self.appearance)
-        Tooltip(self.btn_reset, "Reset text size (Ctrl+0)", self.appearance)
+        bar = header_bar(self.root, APP_NAME, "Month · Projections · Settings", logo="B")
+        self.size_btns = FontSizeButtons(bar, on_change=self._on_tkui_state)
+        self.size_btns.pack(side="right", padx=(10, 0))
+        self.theme_sel = ThemeSelector(bar, on_change=self._on_tkui_state)
+        self.theme_sel.pack(side="right")
+        tips = self.tooltips
+        tips.attach(self.size_btns.smaller, "Smaller text (Ctrl+−)")
+        tips.attach(self.size_btns.larger, "Larger text (Ctrl++)")
+        if self.size_btns.reset_button is not None:
+            tips.attach(self.size_btns.reset_button, "Reset text size (Ctrl+0)")
+        tips.attach(self.theme_sel, "Colour theme. Ctrl+T toggles House Light / House Dark.")
 
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.month_tab = ttk.Frame(self.notebook, padding=12)
         self.proj_tab = ttk.Frame(self.notebook, padding=12)
-        self.settings_tab = ttk.Frame(self.notebook, padding=0)
+        self.settings_tab = ttk.Frame(self.notebook, padding=12)
         self.notebook.add(self.month_tab, text="Month")
         self.notebook.add(self.proj_tab, text="Projections")
         self.notebook.add(self.settings_tab, text="Settings")
@@ -95,62 +101,162 @@ class MainWindow:
         self.month_pane = MonthPane(self)
         self.proj_pane = ProjPane(self)
         self._bind_keys()
-        self._sync_text_buttons()
+        saved = int(self.prefs.get("text_size") or 11)
+        self.manager.apply(size=saved)
+        self.manager.subscribe(self._on_tkui_colors)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     def _build_settings(self) -> None:
-        canvas = tk.Canvas(self.settings_tab, highlightthickness=0)
-        scroll = ttk.Scrollbar(self.settings_tab, orient="vertical", command=canvas.yview)
-        inner = ttk.Frame(canvas, padding=12)
-        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=inner, anchor="nw")
-        canvas.configure(yscrollcommand=scroll.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
-        self.appearance.style_widget(canvas)
-
-        ttk.Label(inner, text="Appearance is in the tab bar (Light / Dark, A− / A+).").pack(anchor="w", pady=(0, 8))
+        inner = ttk.Frame(self.settings_tab)
+        inner.pack(fill="both", expand=True)
+        ttk.Label(inner, text="Theme and text size are in the header (dropdown, A− / A+ / Reset).").pack(anchor="w", pady=(0, 8))
         ttk.Label(inner, text="GnuCash book path").pack(anchor="w", pady=(8, 0))
         self.book_var = tk.StringVar(value=self.store.settings().get("gnucash_book") or "")
         book_row = ttk.Frame(inner)
         book_row.pack(fill="x")
-        ttk.Entry(book_row, textvariable=self.book_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(book_row, text="Save path", command=self._save_book_path).pack(side="left", padx=6)
-        ttk.Button(inner, text="Types…", command=self._open_types).pack(anchor="w", pady=4)
-        ttk.Button(inner, text="Export JSON…", command=self._export_json).pack(anchor="w", pady=4)
-        ttk.Button(inner, text="Import JSON…", command=self._import_json).pack(anchor="w", pady=4)
-        ttk.Button(inner, text="Restore backup…", command=self._restore_backup).pack(anchor="w", pady=4)
+        book_entry = ttk.Entry(book_row, textvariable=self.book_var)
+        book_entry.pack(side="left", fill="x", expand=True)
+        btn_browse = ttk.Button(book_row, text="Browse…", command=self._browse_book)
+        btn_browse.pack(side="left", padx=(6, 0))
+        btn_save_book = ttk.Button(book_row, text="Save path", command=self._save_book_path)
+        btn_save_book.pack(side="left", padx=6)
+        self._build_audit_settings(inner)
+        btn_types = ttk.Button(inner, text="Types…", command=self._open_types)
+        btn_types.pack(anchor="w", pady=4)
+        btn_export = ttk.Button(inner, text="Export JSON…", command=self._export_json)
+        btn_export.pack(anchor="w", pady=4)
+        btn_import = ttk.Button(inner, text="Import JSON…", command=self._import_json)
+        btn_import.pack(anchor="w", pady=4)
+        btn_restore = ttk.Button(inner, text="Restore backup…", command=self._restore_backup)
+        btn_restore.pack(anchor="w", pady=4)
+        btn_month = ttk.Button(inner, text="Change start month…", command=self._change_start_month)
+        btn_month.pack(anchor="w", pady=4)
+        btn_import_gc = ttk.Button(inner, text="Import from GnuCash…", command=self._import_gnucash)
+        btn_import_gc.pack(anchor="w", pady=4)
+        tips = self.tooltips
+        tips.attach(book_entry, "SQLite GnuCash book. The app never writes to it.")
+        tips.attach(btn_browse, "Choose a .gnucash SQLite book.")
+        tips.attach(btn_save_book, "Save the typed book path.")
+        tips.attach(btn_types, "Add, rename, or remove types.")
+        tips.attach(btn_export, "Export all data to JSON (includes notes).")
+        tips.attach(btn_import, "Replace all data from a JSON export.")
+        tips.attach(btn_restore, "Restore a rotated database backup.")
+        tips.attach(btn_month, "Change the month BudgetBuddy starts on (YYYY-MM).")
+        tips.attach(btn_import_gc, "Scan the book and add checking, cards, and loans for the start month.")
 
         ttk.Label(inner, text="Keyboard shortcuts", font=self.appearance.fonts["heading"]).pack(anchor="w", pady=(16, 4))
-        box = tk.Text(inner, height=16, wrap="word", width=64)
+        box_hold, box = text_with_scroll(inner, height=16, wrap="none")
+        box_hold.pack(fill="both", expand=True)
         box.insert("1.0", shortcuts_text())
         box.configure(state="disabled")
-        box.pack(fill="x")
         self.appearance.style_widget(box)
-        self._settings_inner = inner
-        self._settings_canvas = canvas
+        self._settings_shortcuts = box
 
-        def _wheel(event) -> str:
-            delta = -1 if getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0 else 1
-            canvas.yview_scroll(-delta, "units")
-            return "break"
+    def _build_audit_settings(self, inner: ttk.Frame) -> None:
+        """Match window, default tolerance, stale months (§5.1, limits §4.0d).
 
-        canvas.bind("<MouseWheel>", _wheel)
-        canvas.bind("<Button-4>", _wheel)
-        canvas.bind("<Button-5>", _wheel)
+        Each field saves on Enter or when it loses focus, after validation.
+        """
+        box = ttk.Frame(inner)
+        box.pack(anchor="w", pady=(10, 4), fill="x")
+        ttk.Label(box, text="Audit", font=self.appearance.fonts["heading"]).grid(row=0, column=0, columnspan=4, sticky="w")
+        cur = self.store.settings()
+        fields = (
+            ("match_window_days", "Match window (days)", str(cur["match_window_days"]), "Days either side of the due date a GnuCash transaction can match (0–31)."),
+            ("tolerance_pct", "Tolerance %", str(cur["tolerance_pct"]), "Amount drift only beyond max(this % of the amount, the $ below). 0–100."),
+            ("tolerance_abs", "Tolerance $", format_money(int(cur["tolerance_abs"])).replace("$", ""), "Minimum drift in dollars before it's reported."),
+            ("stale_months", "Stale months", str(cur["stale_months"]), "Flag a monthly item with no GnuCash match in this many months (1–24)."),
+        )
+        self._settings_err = ttk.Label(box, text="", style="Danger.TLabel")
+        self._settings_vars = {}
+        for i, (key, label, value, tip) in enumerate(fields):
+            ttk.Label(box, text=label).grid(row=1 + i // 2, column=(i % 2) * 2, sticky="w", padx=(0, 6), pady=2)
+            var = tk.StringVar(value=value)
+            ent = ttk.Entry(box, textvariable=var, width=10)
+            ent.grid(row=1 + i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=(0, 18), pady=2)
+            self._settings_vars[key] = (var, value)
+            ent.bind("<Return>", lambda e, k=key: self._save_audit_setting(k))
+            ent.bind("<KP_Enter>", lambda e, k=key: self._save_audit_setting(k))
+            ent.bind("<FocusOut>", lambda e, k=key: self._save_audit_setting(k))
+            self.tooltips.attach(ent, tip)
+        self._settings_err.grid(row=3, column=0, columnspan=4, sticky="w")
+
+    def _save_audit_setting(self, key: str) -> None:
+        var, last = self._settings_vars[key]
+        raw = var.get().strip()
+        if raw == last:
+            return
+        try:
+            self.store.update_settings(**{key: raw})
+        except BudgetError as exc:
+            self._settings_err.configure(text=str(exc))
+            return
+        self._settings_err.configure(text="")
+        self._settings_vars[key] = (var, raw)
+        # A Settings change marks audit findings out of date (§6.4).
+        self.month_pane.audit.data_changed(self.selected_month)
+
+    def _browse_book(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="GnuCash book",
+            filetypes=[
+                ("GnuCash", "*.gnucash"),
+                ("SQLite", "*.sqlite *.db"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        self.book_var.set(path)
+        self._save_book_path()
 
     def _save_book_path(self) -> None:
+        path = self.book_var.get().strip()
         try:
-            self.store.update_settings(gnucash_book=self.book_var.get().strip())
+            self.store.update_settings(gnucash_book=path)
         except Exception as exc:
             self._fail(exc)
+            return
+        if not path:
+            return
+        from budgetbuddy.errors import BookError
+        from budgetbuddy.gnucash import Book
+
+        try:
+            book = Book(path)
+        except BookError as exc:
+            messagebox.showerror(APP_NAME, str(exc), parent=self.root)
+            return
+        n = len(book.step1_accounts())
+        book.close()
+        messagebox.showinfo(
+            APP_NAME,
+            f"Book saved. {n} checking/card/loan account(s) can be imported.\n"
+            "Use Import from GnuCash… to scan them into the start month.",
+            parent=self.root,
+        )
+
+    def _change_start_month(self) -> None:
+        month = first_run_month(self.root, self.appearance, initial=self.selected_month)
+        if not month:
+            return
+        self.selected_month = month
+        self.prefs["last_viewed_month"] = month
+        save_prefs(self.prefs)
+        self.month_pane._fill_months()
+        self.month_pane.refresh()
+
+    def _import_gnucash(self) -> None:
+        # The whole wizard (accounts + recurring items) is one undo step (§5.3).
+        with self.undo.action(self.conn):
+            import_from_gnucash(self)
+        self.month_pane.refresh()
+        self.proj_pane.refresh()
 
     def _open_types(self) -> None:
-        def saved() -> None:
-            self.undo.clear()
-            self.undo.push(lambda: None)
-
-        types_dialog(self.root, self.store, self.appearance, on_saved=self._after_types)
+        with self.undo.action(self.conn):
+            types_dialog(self.root, self.store, self.appearance, on_saved=self._after_types)
 
     def _after_types(self) -> None:
         self.month_pane.refresh()
@@ -187,6 +293,8 @@ class MainWindow:
         except Exception as exc:
             self.conn.rollback()
             self._fail(exc)
+            return
+        self._data_replaced()
 
     def _restore_backup(self) -> None:
         backups = list_backups()
@@ -215,6 +323,16 @@ class MainWindow:
         except Exception as exc:
             self.conn.rollback()
             self._fail(exc)
+            return
+        self._data_replaced()
+
+    def _data_replaced(self) -> None:
+        """JSON import / Restore backup: clear findings and redraw everything (§6.4)."""
+        self.month_pane.audit.clear()
+        self.month_pane._fill_months()
+        self.month_pane.refresh()
+        self.proj_pane.refresh()
+        messagebox.showinfo(APP_NAME, "Data replaced.", parent=self.root)
 
     def _maybe_first_run_month(self) -> None:
         if self.prefs.get("last_viewed_month"):
@@ -229,29 +347,38 @@ class MainWindow:
         self.month_pane._fill_months()
         self.month_pane.refresh()
 
-    def _on_theme(self) -> None:
-        self.appearance.set_theme(self.theme_var.get())
-        self.prefs["theme"] = self.appearance.theme
+    def _on_tkui_state(self, state=None) -> None:
+        if state is None:
+            state = self.manager.state()
+        self.prefs["theme"] = state["theme"]
+        self.prefs["text_size"] = state["size"]
         save_prefs(self.prefs)
         self.proj_pane.refresh()
-        self.appearance.style_widget(self._settings_canvas)
+        if getattr(self, "_settings_shortcuts", None) is not None:
+            self.appearance.style_widget(self._settings_shortcuts)
+
+    def _on_tkui_colors(self, _colors=None) -> None:
+        if getattr(self, "month_pane", None) is not None:
+            # A repaint isn't a data change: keep audit findings current.
+            audit = self.month_pane.audit
+            audit._busy, was = True, audit._busy
+            try:
+                self.month_pane.refresh()
+            finally:
+                audit._busy = was
+        if getattr(self, "proj_pane", None) is not None:
+            self.proj_pane.refresh()
+
+    def _on_theme(self) -> None:
+        self._on_tkui_state()
 
     def _bump_text(self, delta: int) -> None:
         self.appearance.bump(delta)
-        self.prefs["text_size"] = self.appearance.text_size
-        save_prefs(self.prefs)
-        self._sync_text_buttons()
-        self.proj_pane.refresh()
+        self._on_tkui_state()
 
     def _reset_text(self) -> None:
         self.appearance.reset_text_size()
-        self.prefs["text_size"] = self.appearance.text_size
-        save_prefs(self.prefs)
-        self._sync_text_buttons()
-
-    def _sync_text_buttons(self) -> None:
-        self.btn_minus.state(["!disabled"] if self.appearance.can_decrease() else ["disabled"])
-        self.btn_plus.state(["!disabled"] if self.appearance.can_increase() else ["disabled"])
+        self._on_tkui_state()
 
     def _bind_keys(self) -> None:
         root = self.root
@@ -301,7 +428,11 @@ class MainWindow:
     def _on_undo(self, _event=None):
         if self._typing() or self._modal_open():
             return "break"
-        self.undo.undo()
+        if self.undo.undo():
+            self.month_pane.refresh()
+            self.proj_pane.refresh()
+        else:
+            self.root.bell()
         return "break"
 
     def _tab(self, index: int):
@@ -326,10 +457,7 @@ class MainWindow:
         if self._typing():
             return None
         self.appearance.toggle_theme()
-        self.theme_var.set(self.appearance.theme)
-        self.prefs["theme"] = self.appearance.theme
-        save_prefs(self.prefs)
-        self.proj_pane.refresh()
+        self._on_tkui_state()
         return "break"
 
     def _fail(self, exc: BaseException) -> None:
@@ -353,6 +481,7 @@ class MainWindow:
 
 
 def run_app(*, conn, prefs, lock, root: tk.Tk | None = None) -> tk.Tk:
+    ensure_dpi_awareness()
     own = root is None
     if root is None:
         root = tk.Tk()

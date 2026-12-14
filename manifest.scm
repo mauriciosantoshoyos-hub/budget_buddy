@@ -5,4 +5,4 @@
 (packages->manifest
  (list python
        (list python "tk")
-       xorg-server-xvfb))
+       xvfb-run))

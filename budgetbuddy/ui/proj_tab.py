@@ -9,6 +9,7 @@ from budgetbuddy.money import format_money
 from budgetbuddy.prefs import HORIZONS, save_prefs
 from budgetbuddy.projection import simulate
 from budgetbuddy.ui.charts import ChartCanvas
+from budgetbuddy.ui.dialogs import text_with_scroll
 
 
 class ProjPane:
@@ -25,12 +26,13 @@ class ProjPane:
         box.pack(side="left", padx=6)
         box.bind("<<ComboboxSelected>>", lambda e: self._on_horizon())
         ttk.Label(top, text="months").pack(side="left")
+        host.tooltips.attach(box, "How many months to project (3 / 6 / 12 / 24).")
         self.chart_checking = ChartCanvas(self.tab, host.appearance, height=160)
         self.chart_checking.pack(fill="both", expand=True, pady=4)
         self.chart_debt = ChartCanvas(self.tab, host.appearance, height=160)
         self.chart_debt.pack(fill="both", expand=True, pady=4)
-        self.warn = tk.Text(self.tab, height=6, wrap="word")
-        self.warn.pack(fill="x")
+        warn_hold, self.warn = text_with_scroll(self.tab, height=6, wrap="none")
+        warn_hold.pack(fill="both", expand=True)
         host.appearance.style_widget(self.warn)
         self.refresh()
 
@@ -74,7 +76,10 @@ class ProjPane:
         self.chart_debt.redraw(debt_series)
         self.warn.configure(state="normal")
         self.warn.delete("1.0", "end")
-        lines = [w.message + f" ({w.month}" + (f"-{w.day:02d}" if w.day else "") + ")" for w in sim.warnings]
+        lines = [
+            f"{w.label}: {w.text} ({w.start}" + ("" if w.end == w.start else f" – {w.end}") + ")"
+            for w in sim.warnings
+        ]
         for p in sim.payoff:
             lines.append(f"{p.name}: {p.text}")
         self.warn.insert("1.0", "\n".join(lines) or "No warnings.")

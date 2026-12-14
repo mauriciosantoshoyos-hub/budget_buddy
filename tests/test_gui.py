@@ -59,10 +59,186 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.root.title(), "BudgetBuddy")
 
     def test_theme_toggle(self):
-        self.win.appearance.set_theme("dark")
+        self.win.appearance.set_theme("house-dark")
         self.root.update_idletasks()
-        self.assertEqual(self.win.appearance.theme, "dark")
+        self.assertEqual(self.win.appearance.theme, "house-dark")
         self.win.appearance.bump(1)
         self.assertEqual(self.win.appearance.text_size, 12)
         self.win.appearance.reset_text_size()
         self.assertEqual(self.win.appearance.text_size, 11)
+
+    def test_browse_and_tooltips(self):
+        import tkinter as tk
+
+        texts = []
+
+        def collect(widget) -> None:
+            try:
+                texts.append(str(widget.cget("text")))
+            except tk.TclError:
+                pass
+            for child in widget.winfo_children():
+                collect(child)
+
+        collect(self.root)
+        self.assertIn("Browse…", texts)
+        self.assertGreaterEqual(len(self.win.tooltips.tips), 15)
+
+    def test_month_table_has_both_scrollbars(self):
+        tree = self.win.month_pane.tree
+        self.assertTrue(str(tree.cget("xscrollcommand")))
+        self.assertTrue(str(tree.cget("yscrollcommand")))
+        self.root.update_idletasks()
+        bars = [c for c in tree.master.winfo_children() if c.winfo_class() == "Scrollbar"]
+        self.assertEqual({str(b.cget("orient")) for b in bars}, {"horizontal", "vertical"})
+        self.assertTrue(all(b.winfo_ismapped() for b in bars))
+        tree_bottom = tree.winfo_rooty() + tree.winfo_height()
+        self.assertGreaterEqual(self.win.month_pane.btn_add.winfo_rooty(), tree_bottom - 4)
+
+    def test_text_and_table_always_show_scrollbars(self):
+        from budgetbuddy.ui.dialogs import table_with_scroll, text_with_scroll
+
+        hold, _tree = table_with_scroll(self.root, columns=("a",), show="headings", height=4)
+        hold.pack()
+        thold, text = text_with_scroll(self.root, height=4)
+        thold.pack()
+        self.root.update_idletasks()
+        for widget in (hold, thold):
+            bars = [c for c in widget.winfo_children() if c.winfo_class() == "Scrollbar"]
+            self.assertEqual({str(b.cget("orient")) for b in bars}, {"horizontal", "vertical"})
+            self.assertTrue(all(b.winfo_ismapped() for b in bars))
+        self.assertTrue(str(text.cget("xscrollcommand")))
+        self.assertTrue(str(text.cget("yscrollcommand")))
+
+    def _audit_fixture(self):
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).parent))
+        from test_audit import _BookWriter
+
+        path = Path(self.tmp.name) / "book.gnucash"
+        w = _BookWriter(path)
+        w.tx("2025-12-20", "Opening", ("bank", 500000), ("salary", -500000))
+        for m in ("2026-01", "2026-02"):
+            w.tx(f"{m}-12", "POWER CO", ("bank", -18700), ("power", 18700))
+            w.tx(f"{m}-10", "Netflix", ("bank", -1599), ("food", 1599))
+            w.tx(f"{m}-09", "Netflix 2", ("bank", -1599), ("food", 1599))
+        w.close()
+        store = self.win.store
+        store.update_settings(gnucash_book=str(path))
+        t = {x.name: x.id for x in store.types()}
+        chk = store.add_entity({"type_id": t["Checking Account"], "name": "Checking", "start_month": "2026-01",
+                                "balance": "1", "balance_as_of": "2026-01", "gnucash_account": "bank"})
+        power = store.add_entity({"type_id": t["Monthly Expense"], "name": "Power", "start_month": "2026-01",
+                                  "amount": "150", "due_day": "12", "pay_from": chk.id, "gnucash_account": "power"})
+        return chk, power
+
+    def test_audit_panel_flow(self):
+        chk, power = self._audit_fixture()
+        pane = self.win.month_pane
+        pane.refresh()
+        pane.run_audit()
+        self.root.update_idletasks()
+        panel = pane.audit
+        self.assertIn(str(panel.frame), pane.split.panes())
+        types = [panel._by_iid[i].finding_type for i in panel.tree.get_children()]
+        self.assertIn("amount_drift", types)
+        self.assertIn("balance_drift", types)
+        # Both scrollbars on the findings table too.
+        bars = [c for c in panel.tree.master.winfo_children() if c.winfo_class() == "Scrollbar"]
+        self.assertEqual(len(bars), 2)
+        # Update amount works while fresh, then findings are out of date.
+        iid = next(i for i in panel.tree.get_children() if panel._by_iid[i].finding_type == "amount_drift")
+        panel.tree.selection_set(iid)
+        panel._update_buttons()
+        self.assertFalse(panel.btn_update.instate(["disabled"]))
+        panel.update_amount()
+        self.assertEqual(self.win.store.amount_in_effect(power.id, "2026-01"), 18700)
+        self.assertTrue(panel.out_of_date)
+        self.assertIn("out of date", panel.status_var.get())
+        iid = next(i for i in panel.tree.get_children() if panel._by_iid[i].finding_type == "balance_drift")
+        panel.tree.selection_set(iid)
+        panel._update_buttons()
+        self.assertTrue(panel.btn_sync.instate(["disabled"]))
+        self.assertFalse(panel.btn_ignore.instate(["disabled"]))
+        # Ignore hides it at once; Show ignored brings it back; undo restores.
+        panel.toggle_ignore()
+        self.assertNotIn("balance_drift", [panel._by_iid[i].finding_type for i in panel.tree.get_children()])
+        panel.show_ignored.set(True)
+        panel._fill()
+        self.assertIn("balance_drift", [panel._by_iid[i].finding_type for i in panel.tree.get_children()])
+        self.win._on_undo()  # undoes the Ignore (one step)
+        panel.run()
+        bal = [f for f in panel.findings if f.finding_type == "balance_drift"]
+        self.assertFalse(bal[0].ignored)
+        self.win._on_undo()  # undoes Update amount
+        self.assertEqual(self.win.store.amount_in_effect(power.id, "2026-01"), 15000)
+        self.assertTrue(panel.out_of_date)
+        panel.run()
+        self.assertFalse(panel.out_of_date)
+        # Changing month clears the findings.
+        pane._set_month("2026-02")
+        self.assertEqual(panel.tree.get_children(), ())
+        self.assertIsNone(panel.month)
+
+    def test_audit_without_book_says_so(self):
+        pane = self.win.month_pane
+        pane.run_audit()
+        self.assertIn("No book set", pane.audit.status_var.get())
+
+    def test_audit_settings_save_and_validate(self):
+        var, _ = self.win._settings_vars["match_window_days"]
+        var.set("40")
+        self.win._save_audit_setting("match_window_days")
+        self.assertIn("0–31", self.win._settings_err.cget("text"))
+        self.assertEqual(self.win.store.settings()["match_window_days"], 5)
+        var.set("7")
+        self.win._save_audit_setting("match_window_days")
+        self.assertEqual(self.win.store.settings()["match_window_days"], 7)
+        self.assertEqual(self.win._settings_err.cget("text"), "")
+        var, _ = self.win._settings_vars["tolerance_abs"]
+        var.set("2.50")
+        self.win._save_audit_setting("tolerance_abs")
+        self.assertEqual(self.win.store.settings()["tolerance_abs"], 250)
+
+    def test_wizard_card_details_step(self):
+        import tkinter as tk
+
+        from budgetbuddy.gnucash import Book
+        from budgetbuddy.ui import wizard
+
+        self._audit_fixture()
+        path = self.win.store.settings()["gnucash_book"]
+        import sqlite3
+
+        c = sqlite3.connect(path)
+        c.execute("INSERT INTO transactions VALUES ('pay1', '2026-01-07 10:59:00', '2026-01-07 11:00:00', 'VISA PAY')")
+        c.execute("INSERT INTO splits VALUES ('pay1a', 'pay1', 'bank', -30000, 100, -30000, 100)")
+        c.execute("INSERT INTO splits VALUES ('pay1b', 'pay1', 'visa', 30000, 100, 30000, 100)")
+        c.commit()
+        c.close()
+        book = Book(path)
+        top = tk.Toplevel(self.root)
+        self.win.selected_month = "2026-02"
+        picked = [a for a in book.step1_accounts() if a.guid == "visa"]
+        wizard._step1_details(self.win, top, book, "2026-02", picked)
+        self.root.update_idletasks()
+        def walk(w):
+            for ch in w.winfo_children():
+                yield ch
+                yield from walk(ch)
+
+        nxt = [w for w in walk(top) if w.winfo_class() == "TButton" and w.cget("text") == "Next"]
+        self.assertEqual(len(nxt), 1)
+        nxt[0].invoke()
+        self.root.update_idletasks()
+        cards = [e for e in self.win.store.entities() if e.kind == "card"]
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0].due_day, 7)
+        chk = [e for e in self.win.store.entities() if e.kind == "checking"][0]
+        self.assertEqual(cards[0].pay_from, chk.id)
+        # On to step 2 (recurring) in the same window.
+        self.assertTrue(top.winfo_exists())
+        top.destroy()
+        book.close()

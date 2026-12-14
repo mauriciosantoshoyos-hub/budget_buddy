@@ -20,23 +20,26 @@ python3 -m unittest discover -s tests
 
 GUI tests are skipped automatically when no display is available.
 
-Guix environment (not used to run tests here): `guix shell -m manifest.scm -- python3 -m budgetbuddy`
+Guix: `./start.scm` (wraps `guix shell -m manifest.scm -- python3 -m budgetbuddy`). Not run in this environment (no Guix).
 
 ## Verified in this tree
 
 - SQLite schema (types, entities, amount history, rules, month entries, ignored, settings), first-run defaults, owner-only files
 - XDG paths (`$XDG_DATA_HOME` / `$XDG_CONFIG_HOME` / `$XDG_STATE_HOME` / `budgetbuddy`)
 - Single-instance lock (`BudgetBuddy is already open`)
-- Prefs (theme, text size, last viewed month, horizon, section state) with clamping
+- Prefs (theme, text size, last viewed month, horizon, section state) with clamping; `light`/`dark` map to House Light/Dark
+- Vendored `tkui` header, theme dropdown (House Light/Dark, Nord, Dusk, Solarized, High Contrast), A−/A+/Reset
 - Types and entity CRUD + amount history + validation
-- Session undo stack (20 steps)
+- Session undo (`Ctrl+Z`, last 20 actions): Add/Edit/Delete/Deactivate/Fork/notes/Paid–Due, Types dialog, GnuCash import wizard, audit actions; JSON import and Restore backup clear it
 - JSON export/import validation (import refuses duplicate type names)
-- Light/Dark palettes meeting the spec contrast pairs
-- Main window: Month / Projections / Settings tabs, A−/A+, Light/Dark, shortcuts list, Types / JSON / Restore backup
+- Main window: Month / Projections / Settings tabs, shortcuts list, Types / JSON / Restore backup
+- Persistent scrollbars on the Month table, audit list, notes, wizard tables, warnings and shortcuts
 - Month tab: dropdown and ‹/›, section tree, totals (Income / Expenses / Paid / Due / Left over), Add/Edit/Delete/Deactivate, notes, Paid/Due toggle, card auto payment = charges, yearly items only in their month, forks
 - Projections: daily simulation (income before bills, loan interest), checking and total-debt charts, overdraft warnings, payoff labels, horizon 3/6/12/24
-- GnuCash: read-only SQLite books, Settings book path, `scripts/live_check.py` (default `References/2026_Ledger.gnucash` or `$BUDGETBUDDY_BOOK`)
-- Audit: Run Audit on the Month tab (link-broken and missing findings when a book is set)
+- GnuCash: read-only SQLite books (XML / non-SQLite / non-GnuCash files rejected with a message), scheduled-transaction templates ignored, Settings book path with Browse…, Change start month, `scripts/live_check.py`
+- Import from GnuCash wizard: step 1 accounts, then APR / due day / Pay from for cards and loans (pre-filled from the last payment in the book), step 2 recurring items from the past 12–25 months
+- Audit: Run Audit shows a findings panel under the Month table — Untracked, Missing, Amount drift, Balance drift, Stale, Link broken — with Add as entity, Update amount, Sync balance, Ignore/Unignore (spec scopes), Show ignored; findings clear on month change and go out of date after edits
+- Settings tab: audit match window, tolerance (% and $), stale months; validated, saved on Enter / focus-out
 
 ## Data
 

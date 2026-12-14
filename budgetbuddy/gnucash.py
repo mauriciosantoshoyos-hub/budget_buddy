@@ -60,9 +60,12 @@ class Book:
         reason = describe_unreadability(self.path)
         if reason:
             raise BookError(reason)
-        header = self.path.read_bytes()[:16]
-        if header.startswith(b"\x1f\x8b") or header[:5] == b"<?xml" or b"gnc-v2" in header:
-            raise BookError("Not a GnuCash book")
+        with open(self.path, "rb") as fh:
+            header = fh.read(64)
+        if header.startswith(b"\x1f\x8b") or header.lstrip().startswith(b"<?xml") or b"gnc-v2" in header:
+            raise BookError("This book is XML; in GnuCash use File › Save As… › sqlite3")
+        if not header.startswith(b"SQLite format 3\x00"):
+            raise BookError("Not a SQLite book")
         try:
             self.conn = _open_sqlite(self.path)
         except sqlite3.OperationalError as exc:
@@ -74,6 +77,10 @@ class Book:
         except sqlite3.Error as exc:
             raise BookError("Not a GnuCash book") from exc
         self._accounts = self._load_accounts()
+        self.root_guid = self._root("root_account_guid")
+        self.template_root_guid = self._root("root_template_guid")
+        root = self._accounts.get(self.root_guid or "")
+        self.currency = root.commodity_guid if root else None
 
     def _temp_copy(self) -> sqlite3.Connection:
         fd, name = tempfile.mkstemp(prefix="budgetbuddy-book-")
@@ -122,15 +129,37 @@ class Book:
             parts = []
             cur = acc
             seen = set()
-            while cur and cur.guid not in seen:
+            while cur and cur.guid not in seen and cur.account_type != "ROOT":
                 seen.add(cur.guid)
                 parts.append(cur.name)
                 cur = accounts.get(cur.parent_guid or "")
             acc.path = ":".join(reversed(parts))
         return accounts
 
+    def _root(self, col: str) -> str | None:
+        try:
+            row = self.conn.execute(f"SELECT {col} FROM books LIMIT 1").fetchone()
+        except sqlite3.Error:
+            return None
+        return row[0] if row else None
+
+    def is_template(self, guid: str) -> bool:
+        """True for scheduled-transaction template accounts (ignored everywhere, §6.1)."""
+        root = getattr(self, "template_root_guid", None)
+        if not root:
+            return False
+        cur = self._accounts.get(guid)
+        seen: set[str] = set()
+        while cur is not None and cur.guid not in seen:
+            if cur.guid == root:
+                return True
+            seen.add(cur.guid)
+            cur = self._accounts.get(cur.parent_guid or "")
+        return guid == root
+
     def accounts(self) -> list[BookAccount]:
-        return list(self._accounts.values())
+        """Real accounts: no template (scheduled-transaction) accounts."""
+        return [a for a in self._accounts.values() if not self.is_template(a.guid)]
 
     def account(self, guid: str) -> BookAccount | None:
         return self._accounts.get(guid)
@@ -148,6 +177,32 @@ class Book:
             for a in self._accounts.values()
             if a.account_type in want and not a.hidden and not a.placeholder
         ]
+
+    def step1_accounts(self) -> list[BookAccount]:
+        return [
+            a
+            for a in self.accounts()
+            if a.account_type in {"BANK", "CREDIT", "LIABILITY"}
+            and not a.hidden
+            and not a.placeholder
+        ]
+
+    def balance_on(self, guid: str, month: str) -> int:
+        """Signed app cents on day 1 of ``month`` (CREDIT/LIABILITY flipped)."""
+        year, mon = month.split("-")
+        cutoff = f"{year}{mon}01"
+        rows = self.conn.execute(
+            """SELECT s.quantity_num, s.quantity_denom
+               FROM splits s JOIN transactions t ON t.guid = s.tx_guid
+               WHERE s.account_guid = ?
+                 AND replace(substr(t.post_date, 1, 10), '-', '') < ?""",
+            (guid, cutoff),
+        ).fetchall()
+        cents = self.summed_quantity_cents([(r[0], r[1]) for r in rows])
+        acc = self._accounts.get(guid)
+        if acc is not None and acc.account_type in {"CREDIT", "LIABILITY"}:
+            return -cents
+        return cents
 
     def quantity_cents(self, num: int, denom: int) -> int:
         if denom == 0:
