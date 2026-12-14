@@ -212,6 +212,16 @@ class AuditTests(unittest.TestCase):
         self.assertFalse(self.by(self.audit(), "balance_drift"))
         self.assertFalse(self.by(self.audit(), "amount_drift"))
 
+    def test_sync_balance_clears_passed_target_only(self):
+        f = self.by(self.audit(), "balance_drift")[0]
+        self.conn.execute("UPDATE entities SET target_month='2026-02' WHERE id=?", (self.chk.id,))
+        told = sync_balance(self.store, f, "2026-03")
+        self.assertIsNone(self.store.entity(self.chk.id).target_month)
+        self.assertIn("2026-02", told)
+        self.conn.execute("UPDATE entities SET target_month='2026-03' WHERE id=?", (self.chk.id,))
+        self.assertIsNone(sync_balance(self.store, f, "2026-03"))
+        self.assertEqual(self.store.entity(self.chk.id).target_month, "2026-03")
+
     def test_no_book_or_card_on_auto(self):
         self.assertEqual(run_audit(self.store, "2026-03", None).findings, [])
         self.store.update_entity(self.visa.id, {"amount": None, "reset_to_auto": True}, selected_month="2026-01")

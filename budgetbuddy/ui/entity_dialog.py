@@ -9,7 +9,7 @@ from typing import Any
 
 from budgetbuddy.errors import BookError, ValidationError
 from budgetbuddy.model import Entity, Store
-from budgetbuddy.money import format_money, parse_apr, parse_money
+from budgetbuddy.money import format_money
 from budgetbuddy.months import parse_month
 from budgetbuddy.ui.dialogs import (
     attach_dialog_tips,
@@ -382,43 +382,24 @@ def entity_dialog(
         suggestion: dict[str, int | None] = {"cents": None}
 
         def update_helper(*_a) -> None:
-            from budgetbuddy.loanhelp import interest_only_floor, payment_to_finish_by
+            from budgetbuddy.loanhelp import helper_view
 
-            suggestion["cents"] = None
-            use_btn.state(["disabled"])
-            try:
-                bal = parse_money(vars["balance"].get(), allow_negative=True) if vars["balance"].get().strip() else None
-                apr = parse_apr(vars["apr"].get()) if vars["apr"].get().strip() else None
-            except ValidationError:
-                helper_var.set("")
-                return
-            if bal is None or apr is None:
-                helper_var.set("Enter balance and APR to see the interest-only floor.")
-                return
-            lines = [f"Interest-only floor: {format_money(interest_only_floor(bal, apr))}/month"]
-            target = vars["target_month"].get().strip()
-            if target:
-                try:
-                    asof = parse_month(vars["balance_as_of"].get().strip() or month)
-                    target = parse_month(target)
-                    pay = payment_to_finish_by(bal, apr, asof, target)
-                except ValidationError as exc:
-                    lines.append(str(exc))
-                else:
-                    if pay is None:
-                        lines.append("Not reachable within the money limit.")
-                    else:
-                        lines.append(f"Payment to finish by {target}: {format_money(pay)}/month")
-                        suggestion["cents"] = pay
-                        use_btn.state(["!disabled"])
-            helper_var.set("\n".join(lines))
+            floor_text, finish_text, warn, cents = helper_view(
+                vars["balance"].get(), vars["apr"].get(), vars["balance_as_of"].get(),
+                vars["target_month"].get(), vars["amount"].get(),
+            )
+            pal = appearance.palette()
+            helper.configure(foreground=pal["warn"] if warn else pal["text"])
+            helper_var.set("\n".join(t for t in (floor_text, finish_text) if t))
+            suggestion["cents"] = cents
+            use_btn.state(["!disabled"] if cents is not None else ["disabled"])
 
         def use_suggestion() -> None:
             if suggestion["cents"] is not None:
                 vars["amount"].set(_plain_money(suggestion["cents"]))
 
         use_btn.configure(command=use_suggestion)
-        for key in ("balance", "apr", "target_month", "balance_as_of"):
+        for key in ("balance", "apr", "target_month", "balance_as_of", "amount"):
             vars[key].trace_add("write", update_helper)
         update_helper()
     if kind in ("expense", "income"):

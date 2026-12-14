@@ -210,17 +210,10 @@ class Store:
         return self.type_by_id(type_id)
 
     def _unique_type_name(self, name: str, *, exclude_id: int | None = None) -> None:
-        if exclude_id is None:
-            row = self.conn.execute(
-                "SELECT id FROM entity_types WHERE name = ? COLLATE NOCASE",
-                (name,),
-            ).fetchone()
-        else:
-            row = self.conn.execute(
-                "SELECT id FROM entity_types WHERE name = ? COLLATE NOCASE AND id != ?",
-                (name, exclude_id),
-            ).fetchone()
-        if row is not None:
+        # SQLite NOCASE is ASCII-only; the spec requires Unicode casefold.
+        folded = name.casefold()
+        rows = self.conn.execute("SELECT id, name FROM entity_types").fetchall()
+        if any(row["id"] != exclude_id and row["name"].casefold() == folded for row in rows):
             raise ValidationError("A type with that name already exists.")
 
     def update_type(

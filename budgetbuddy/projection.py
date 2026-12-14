@@ -28,9 +28,11 @@ class Warning:
     label: str
     text: str
     entity_id: int | None = None
+    detail: str = ''
     @property
     def message(self) -> str:
-        return f"{self.text}, {self.label}"
+        """Display line, e.g. "Main Bank below $0, Jan 1–10 (lowest −$212.40)" (§7)."""
+        return f"{self.text}, {self.label}" + (f" ({self.detail})" if self.detail else '')
 
 @dataclass
 class Payoff:
@@ -84,10 +86,10 @@ def _warnings_daily(kind, entity, records):
 def _daily_warning(kind,e,rows):
     a,b=rows[0][0],rows[-1][0]
     if kind=='below_zero':
-        worst=min(x[1] for x in rows); text=f'{e.name} below $0 (lowest {format_money(worst).replace("-", "−")})'
+        worst=min(x[1] for x in rows); text=f'{e.name} below $0'; detail=f'lowest {format_money(worst).replace("-", "−")}'
     else:
-        worst=max(x[1] for x in rows); text=f'{e.name} over its limit (highest {format_money(worst)})'
-    return Warning(kind,a.isoformat(),b.isoformat(),_date_label(a,b),text,e.id)
+        worst=max(x[1] for x in rows); text=f'{e.name} over its limit'; detail=f'highest {format_money(worst)}'
+    return Warning(kind,a.isoformat(),b.isoformat(),_date_label(a,b),text,e.id,detail)
 
 def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=False):
     months=[_month_at(start,i) for i in range(count)]
@@ -113,7 +115,7 @@ def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=
             dt=date(y,mo,day)
             if day==1:
                 for e in entities:
-                    if e.kind=='card' and _in_range(e,m): debts[e.id]=debts.get(e.id,0)+charges[e.id,m]
+                    if e.kind=='card' and m>=e.start_month: debts[e.id]=debts.get(e.id,0)+charges[e.id,m]
             for e in entities:
                 if e.kind=='income' and _shown(e,m) and clamp_day(y,mo,e.deposit_day or 1)==day and e.deposit_to in checking:
                     checking[e.deposit_to]+=amounts[e.id,m]
@@ -121,7 +123,7 @@ def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=
                 if e.kind=='expense' and _shown(e,m) and e.extra.get('pay_from_kind')=='checking' and clamp_day(y,mo,e.due_day or 1)==day and e.pay_from in checking:
                     checking[e.pay_from]-=amounts[e.id,m]
             for e in entities:
-                if e.kind not in ('loan','card') or not _in_range(e,m) or clamp_day(y,mo,e.due_day or 1)!=day: continue
+                if e.kind not in ('loan','card') or m<e.start_month or clamp_day(y,mo,e.due_day or 1)!=day: continue
                 bal=debts[e.id]
                 first=(m==start or m==e.start_month)
                 if e.kind=='loan': interest=interest_cents(max(bal,0),e.apr or '0')
@@ -136,10 +138,10 @@ def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=
                 debts[e.id]=bal; prev_due[e.id]=bal
                 payoffdata[e.id].append((m,bal, payments[e.id,m],interest,charges.get((e.id,m),0)))
             for e in entities:
-                if e.kind=='card' and e.card_limit and debts.get(e.id,0)>e.card_limit:
+                if e.kind=='card' and m>=e.start_month and e.card_limit and debts.get(e.id,0)>e.card_limit:
                     daily.setdefault(('over_limit',e.id),[]).append((dt,debts[e.id]))
             for e in entities:
-                if e.kind=='checking' and checking[e.id]<0: daily.setdefault(('below_zero',e.id),[]).append((dt,checking[e.id]))
+                if e.kind=='checking' and m>=e.start_month and checking[e.id]<0: daily.setdefault(('below_zero',e.id),[]).append((dt,checking[e.id]))
             if collect_warnings:
                 for e in entities:
                     if e.kind in ('expense','income','loan','card') and _in_range(e,m):
@@ -169,7 +171,48 @@ def _group_monthly(records, kind):
             out.append(Warning(kind,a,b,label,txt,eid))
     return out
 
-def simulate(store: Store, start_month: str, horizon: int, *, payoff: bool=True) -> Simulation:
+class ScratchStore:
+    """A What-if scratch copy (§7): reads come from ``store`` with edits on top.
+
+    ``amounts`` maps entity id -> (effective month, cents or None for card auto);
+    the edit applies from that month until the entity's next stored row, exactly
+    like an ``amount_history`` row would. ``balances`` maps account id -> cents.
+    Nothing is written to ``store``.
+    """
+
+    def __init__(self, store: Store, amounts: dict[int, tuple[str, int | None]] | None = None,
+                 balances: dict[int, int] | None = None) -> None:
+        self.store = store
+        self.amounts = dict(amounts or {})
+        self.balances = dict(balances or {})
+
+    def entities(self) -> list[Entity]:
+        out = self.store.entities()
+        for e in out:
+            if e.id in self.balances:
+                e.balance = self.balances[e.id]
+        return out
+
+    def next_row_month(self, entity_id: int, month: str) -> str | None:
+        row = self.store.conn.execute(
+            "SELECT MIN(effective_month) FROM amount_history WHERE entity_id = ? AND effective_month > ?",
+            (entity_id, month),
+        ).fetchone()
+        return row[0] if row else None
+
+    def amount_in_effect(self, entity_id: int, month: str) -> int | None:
+        edit = self.amounts.get(entity_id)
+        if edit is not None and month >= edit[0]:
+            later = self.next_row_month(entity_id, edit[0])
+            if later is None or month < later:
+                return edit[1]
+        return self.store.amount_in_effect(entity_id, month)
+
+    def __getattr__(self, name):
+        return getattr(self.store, name)
+
+
+def simulate(store: Store | ScratchStore, start_month: str, horizon: int, *, payoff: bool=True) -> Simulation:
     start=parse_month(start_month)
     if horizon<1: raise ValueError('horizon must be positive')
     entities=[attach_kinds(store,e) for e in store.entities()]
@@ -191,7 +234,9 @@ def simulate(store: Store, start_month: str, horizon: int, *, payoff: bool=True)
         _, _, _, pdata, _, _, _ = _simulate(store, entities, start, 360)
         for e in sorted((x for x in entities if x.kind in ('loan','card') and any(_in_range(x,_month_at(start,i)) for i in range(horizon))),key=lambda x:(0 if x.kind=='loan' else 1,x.name.casefold())):
             bal=e.balance or 0; payment=payments.get((e.id,max(start,e.start_month)),0)
-            rows=pdata[e.id]
+            # Cases 2-4 ignore an end_month after the run's last month (§7).
+            end=e.end_month if e.end_month and e.end_month<=_month_at(start,359) else None
+            rows=[r for r in pdata[e.id] if end is None or r[0]<=end]
             if e.kind=='loan' and bal<=0: text='Paid off'
             elif e.kind=='card' and bal<=0 and all(r[1]<=0 for r in rows): text='Paid in full'
             else:
@@ -200,8 +245,8 @@ def simulate(store: Store, start_month: str, horizon: int, *, payoff: bool=True)
                 for m,b,*_ in rows:
                     if b<=0 and (e.kind!='card' or bal>0 or positive): reached=m; break
                     if b>0: positive=True
-                if reached and (not e.end_month or reached<=e.end_month): text=reached
-                elif e.end_month and e.end_month<=_month_at(start,359): text=f'Ended {e.end_month}'
+                if reached: text=reached
+                elif end: text=f'Ended {end}'
                 elif rows and all(r[2] <= (r[3] if e.kind=='loan' else r[3]+r[4]) for r in rows): text='Never (payment ≤ interest)'
                 else: text='> 30 years'
             sim.payoff.append(Payoff(e.id,e.name,e.kind,bal,e.apr or '0',payment,text))

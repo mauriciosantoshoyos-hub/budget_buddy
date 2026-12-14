@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 from budgetbuddy.audit import (
     FINDING_TYPES,
@@ -266,8 +266,10 @@ class AuditPanel:
         if f is None or self.out_of_date or self.month is None:
             return
         with self.host.undo.action(self.host.store.conn):
-            sync_balance(self.host.store, f, self.month)
+            told = sync_balance(self.host.store, f, self.month)
         self._changed()
+        if told:
+            messagebox.showinfo("Sync balance", told, parent=self.host.root)
 
     def add_as_entity(self) -> None:
         f = self._selected()

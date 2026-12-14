@@ -32,7 +32,7 @@ class ProjectionTests(unittest.TestCase):
         self.assertNotIn(c.id,pts[0].checking); self.assertIn(c.id,pts[31].checking); self.assertNotIn(c.id,pts[-1].checking)
     def test_below_zero_grouped_per_account_with_worst_balance(self):
         self.checking(balance=-100); sim=simulate(self.store,'2026-01',1,payoff=False); w=[x for x in sim.warnings if x.kind=='below_zero']
-        self.assertEqual(len(w),1); self.assertEqual((w[0].start,w[0].end),('2026-01-01','2026-01-31')); self.assertIn('lowest −$1.00',w[0].text)
+        self.assertEqual(len(w),1); self.assertEqual((w[0].start,w[0].end),('2026-01-01','2026-01-31')); self.assertIn('lowest −$1.00',w[0].message); self.assertEqual(w[0].text,'Main below $0')
     def test_yearly_items_and_year_rollover(self):
         c=self.checking(); self.store.add_entity({'type_id':self._type('Yearly Income').id,'name':'Bonus','start_month':'2999-12','amount':1000,'deposit_day':1,'deposit_month':12,'deposit_to':c.id})
         sim=simulate(self.store,'2999-12',2,payoff=False); self.assertEqual(sim.points[0].checking[c.id],1000); self.assertEqual(sim.points[-1].month,'3000-01')
@@ -89,5 +89,26 @@ class ProjectionTests(unittest.TestCase):
     def test_amounts_continue_past_year_2999(self):
         c=self.checking(start='2999-12'); self.store.add_entity({'type_id':self._type('Monthly Income').id,'name':'Pay','start_month':'2999-12','amount':500,'deposit_day':1,'deposit_to':c.id})
         sim=simulate(self.store,'2999-12',3,payoff=False); self.assertEqual(sim.points[-1].checking[c.id],1500)
+
+    def test_ended_debt_keeps_accruing_interest_without_payments(self):
+        c=self.checking(balance=100000); l=self.loan(c,100000,'12',10000,end='2026-01')
+        pts=simulate(self.store,'2026-01',2,payoff=False).points
+        feb=[p for p in pts if p.month=='2026-02'][-1]
+        self.assertNotIn(l.id,feb.debts)  # hidden from charts after end_month
+        self.assertEqual(feb.checking[c.id],100000-10000)  # no February payment
+    def test_ended_debt_interest_continues_in_payoff_run(self):
+        c=self.checking(balance=100000); l=self.loan(c,100000,'12',10000,end='2026-01')
+        sim=simulate(self.store,'2026-01',2)
+        self.assertEqual(next(p for p in sim.payoff if p.entity_id==l.id).text,'Ended 2026-01')
+    def test_no_below_zero_warning_before_account_starts(self):
+        self.checking(balance=-100,start='2026-03'); sim=simulate(self.store,'2026-01',3,payoff=False)
+        w=[x for x in sim.warnings if x.kind=='below_zero']
+        self.assertEqual([(x.start,x.end) for x in w],[('2026-03-01','2026-03-31')])
+    def test_card_at_zero_positive_only_after_end_month_is_paid_in_full(self):
+        c=self.checking(balance=100000)
+        k=self.store.add_entity({'type_id':self._type('Credit Card').id,'name':'Card','start_month':'2026-01','end_month':'2026-03','balance':0,
+            'balance_as_of':'2026-01','apr':'0','due_day':1,'pay_from':c.id,'amount':None})
+        self.charge(k,5000)
+        self.assertEqual(self.payoff(k.id),'Paid in full')
 
 if __name__=='__main__': unittest.main()

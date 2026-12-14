@@ -247,5 +247,15 @@ def unignore_finding(store,f):
         else:store.conn.execute('DELETE FROM ignored WHERE finding_type=? AND entity_id=? AND month=?',(f.finding_type,f.entity_id,f.month))
 def update_amount(store,f):
     with store.conn:store.set_amount(f.entity_id,f.month,abs(f.matched_amount),always_write=True)
-def sync_balance(store,f,month):
-    with store.conn:store.conn.execute('UPDATE entities SET balance=?,balance_as_of=? WHERE id=?',(f.book_balance,month,f.entity_id))
+def sync_balance(store,f,month) -> str | None:
+    """Set balance/as-of from the book; a payoff target the new as-of passes is cleared (§4.2).
+
+    Returns a message to show when a target was cleared, else None."""
+    e=store.entity(f.entity_id)
+    cleared=e.target_month is not None and e.target_month<month
+    with store.conn:
+        if cleared:
+            store.conn.execute('UPDATE entities SET balance=?,balance_as_of=?,target_month=NULL WHERE id=?',(f.book_balance,month,f.entity_id))
+        else:
+            store.conn.execute('UPDATE entities SET balance=?,balance_as_of=? WHERE id=?',(f.book_balance,month,f.entity_id))
+    return f'{e.name}: payoff target {e.target_month} cleared (balance is now as of {month}).' if cleared else None

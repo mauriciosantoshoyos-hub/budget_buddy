@@ -25,7 +25,7 @@ from budgetbuddy.errors import BudgetError
 from budgetbuddy.importdata import validated_dump
 from budgetbuddy.model import Store
 from budgetbuddy.money import format_money
-from budgetbuddy.prefs import save_prefs
+from budgetbuddy.prefs import MAX_TEXT_SIZE, MIN_TEXT_SIZE, save_prefs
 from budgetbuddy.ui.appearance import Appearance
 from budgetbuddy.ui.dialogs import (
     confirm_import,
@@ -49,6 +49,10 @@ from tkui import (
     ensure_dpi_awareness,
     header_bar,
 )
+from tkui import theme as _tkui_theme
+
+# §5.1a: text size runs 8–32 pt; the vendored tkui defaults to a 22 pt ceiling.
+_tkui_theme.MIN_SIZE, _tkui_theme.MAX_SIZE = MIN_TEXT_SIZE, MAX_TEXT_SIZE
 
 
 def _focus_is_entry(widget: tk.Misc | None) -> bool:
@@ -109,6 +113,7 @@ class MainWindow:
         self._bind_keys()
         saved = int(self.prefs.get("text_size") or 11)
         self.manager.apply(size=saved)
+        self._sync_size_buttons()
         self.manager.subscribe(self._on_tkui_colors)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -359,6 +364,7 @@ class MainWindow:
         self.prefs["theme"] = state["theme"]
         self.prefs["text_size"] = state["size"]
         save_prefs(self.prefs)
+        self._sync_size_buttons()
         self.proj_pane.refresh()
         if getattr(self, "_settings_shortcuts", None) is not None:
             self.appearance.style_widget(self._settings_shortcuts)
@@ -378,12 +384,18 @@ class MainWindow:
     def _on_theme(self) -> None:
         self._on_tkui_state()
 
+    def _sync_size_buttons(self) -> None:
+        self.size_btns.smaller.state(["disabled"] if self.appearance.text_size <= MIN_TEXT_SIZE else ["!disabled"])
+        self.size_btns.larger.state(["disabled"] if self.appearance.text_size >= MAX_TEXT_SIZE else ["!disabled"])
+
     def _bump_text(self, delta: int) -> None:
         self.appearance.bump(delta)
+        self._sync_size_buttons()
         self._on_tkui_state()
 
     def _reset_text(self) -> None:
         self.appearance.reset_text_size()
+        self._sync_size_buttons()
         self._on_tkui_state()
 
     def _bind_keys(self) -> None:
