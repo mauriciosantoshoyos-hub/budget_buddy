@@ -937,30 +937,48 @@ class Store:
             (entity_id, trimmed if trimmed else "", pct, abs_cents),
         )
 
-    def same_name_overlap(self, name: str, start: str, end: str | None, *, exclude_id: int | None = None) -> list[Entity]:
-        folded = _trim_name(name).casefold()
-        hits = []
-        for ent in self.entities():
-            if exclude_id is not None and ent.id == exclude_id:
-                continue
-            if ent.name.strip().casefold() != folded:
-                continue
-            if _ranges_overlap(start, end, ent.start_month, ent.end_month) and _shown_overlap(
-                self, ent, start, end, name
-            ):
-                hits.append(ent)
-        return hits
+    def overlaps_for(self, entity_id: int) -> list[Entity]:
+        """Entities with the same trimmed, casefolded name that are **shown** in
+        at least one month together with ``entity_id`` (§4.0c)."""
+        me = self.entity(entity_id)
+        folded = me.name.strip().casefold()
+        return [
+            other
+            for other in self.entities()
+            if other.id != me.id and other.name.strip().casefold() == folded and shown_together(me, other)
+        ]
 
 
-def _ranges_overlap(a0: str, a1: str | None, b0: str, b1: str | None) -> bool:
-    a_end = a1 or "2999-12"
-    b_end = b1 or "2999-12"
-    return a0 <= b_end and b0 <= a_end
+def shown_together(a: Entity, b: Entity) -> bool:
+    """True if ``a`` and ``b`` are both shown in some common month.
+
+    Showing is periodic by month-of-year once in range, so twelve consecutive
+    months of the common range (or all of it, if shorter) decide it exactly.
+    """
+    from budgetbuddy.months import add_months
+
+    start = max(a.start_month, b.start_month)
+    end = min(a.end_month or "2999-12", b.end_month or "2999-12")
+    month = start
+    for _ in range(12):
+        if month > end:
+            return False
+        if a.is_shown(month) and b.is_shown(month):
+            return True
+        if month >= "2999-12":
+            return False
+        month = add_months(month, 1)
+    return False
 
 
-def _shown_overlap(store: Store, other: Entity, start: str, end: str | None, name: str) -> bool:
-    # Conservative: if both can be shown in some common month.
-    return True
+def overlap_warning(store: Store, entity_id: int) -> str | None:
+    """The save-time same-name overlap warning (§4.0c), or None."""
+    others = store.overlaps_for(entity_id)
+    if not others:
+        return None
+    me = store.entity(entity_id)
+    names = ", ".join(f"{o.name} ({o.start_month}–{o.end_month or 'open'})" for o in others)
+    return f"{me.name} is shown in the same months as {names}. Both rows are marked ⚠."
 
 
 ENTITY_FIELD_NAMES = (

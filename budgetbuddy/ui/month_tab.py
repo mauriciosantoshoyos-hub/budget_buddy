@@ -5,6 +5,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from budgetbuddy import inline
 from budgetbuddy.errors import ValidationError
 from budgetbuddy.money import format_money
 from budgetbuddy.months import (
@@ -12,15 +13,21 @@ from budgetbuddy.months import (
     parse_month,
     surrounding_months,
 )
-from budgetbuddy.monthview import SECTION_TITLES, SECTIONS, build_month
+from budgetbuddy.monthview import SECTION_TITLES, SECTIONS, build_month, month_entry
 from budgetbuddy.ui.audit_panel import AuditPanel
+from budgetbuddy.ui.cell_edit import CellEditor, CellTip
 from budgetbuddy.ui.dialogs import table_with_scroll
 from budgetbuddy.ui.entity_dialog import (
+    ask_fork,
     deactivate_dialog,
     entity_dialog,
     notes_dialog,
     pick_type,
 )
+
+MONTH_COLUMNS = ("name", "amount", "pay", "day", "status", "detail", "notes")
+# Treeview column id -> inline-editable field (§5.2); Status/Notes are click-only.
+COLUMN_KEYS = {"#1": "name", "#2": "amount", "#3": "pay", "#4": "day", "#6": "detail"}
 
 
 class MonthPane:
@@ -28,6 +35,8 @@ class MonthPane:
         self.host = host
         self.tab = host.month_tab
         self._entity_ids: dict[str, int] = {}
+        self._row_info: dict[str, tuple[str, str]] = {}
+        self._editor: CellEditor | None = None
         self._build()
         self.refresh()
 
@@ -48,7 +57,7 @@ class MonthPane:
         self.totals_var = tk.StringVar(value="")
         ttk.Label(top, textvariable=self.totals_var).pack(side="left", padx=16)
 
-        cols = ("name", "amount", "pay", "day", "status", "detail", "notes")
+        cols = MONTH_COLUMNS
         # Table on top, audit findings below (shown after Run Audit).
         self.split = ttk.PanedWindow(tab, orient=tk.VERTICAL)
         holder, self.tree = table_with_scroll(self.split, columns=cols, show="tree headings", selectmode="browse")
@@ -96,7 +105,13 @@ class MonthPane:
         self.tree.bind("<Double-1>", self._on_double)
         self.tree.bind("<Button-1>", self._on_click, add="+")
         self.tree.bind("<Return>", lambda e: self.edit())
-        self.tree.bind("<F2>", lambda e: self._inline_amount())
+        self.tree.bind("<F2>", self._inline_amount)
+        self.tree.bind("<Motion>", self._hover, add="+")
+        self.tree.bind("<Leave>", lambda e: self.cell_tip.hide(), add="+")
+        self.tree.bind("<<TreeviewSelect>>", self._selection_tip, add="+")
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>", "<Configure>"):
+            self.tree.bind(seq, lambda e: self._cancel_edit(), add="+")
+        self.cell_tip = CellTip(self.tree, tips)
         self.tree.bind("<space>", lambda e: self.toggle_status())
         self.tree.bind("n", lambda e: self.notes())
         self.tree.bind("<Delete>", lambda e: self.delete())
@@ -138,8 +153,12 @@ class MonthPane:
         open_state = {
             s: tree.item(s, "open") if tree.exists(s) else True for s in SECTIONS
         }
+        self._cancel_edit()
+        if hasattr(self, "cell_tip"):
+            self.cell_tip.hide()
         tree.delete(*tree.get_children())
         self._entity_ids.clear()
+        self._row_info.clear()
         if hasattr(self, "audit"):
             self.audit.data_changed(self.host.selected_month)
         if not self.host.selected_month:
@@ -192,6 +211,10 @@ class MonthPane:
                     tags=("due",) if row.status == "● Due" else (),
                 )
                 self._entity_ids[child] = row.entity.id
+                self._row_info[child] = (
+                    self._notes_text(row.entity),
+                    ("Same name, shown this month: " + "; ".join(row.overlap_with)) if row.overlap_with else "",
+                )
         self._fit_columns()
         self._sync_buttons()
         if getattr(self.host, "proj_pane", None):
@@ -361,10 +384,16 @@ class MonthPane:
             self.tree.item(iid, open=False)
 
     def _on_double(self, event) -> str | None:
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return None
         col = self.tree.identify_column(event.x)
+        row = self.tree.identify_row(event.y)
         if col in ("#5", "#7"):
-            return "break"
-        return None
+            return "break"  # single-click cells; a double-click does nothing extra
+        key = COLUMN_KEYS.get(col)
+        if row and key:
+            self.begin_edit(row, key)
+        return "break"
 
     def _on_click(self, event) -> None:
         col = self.tree.identify_column(event.x)
@@ -378,7 +407,117 @@ class MonthPane:
             self.host.root.after_idle(self.notes)
 
     def _inline_amount(self, _event=None):
+        sel = self.tree.selection()
+        if sel and sel[0] in self._entity_ids:
+            self.begin_edit(sel[0], "amount")
         return "break"
+
+    # -- inline edit (§5.2) -------------------------------------------------
+
+    def begin_edit(self, iid: str, key: str) -> bool:
+        """Open the cell editor; False if that cell isn't inline-editable."""
+        eid = self._entity_ids.get(iid)
+        month = self.host.selected_month
+        if eid is None or not month:
+            return False
+        store = self.host.store
+        ent = store.entity(eid)
+        if not inline.editable(ent, key):
+            return False
+        self._cancel_edit()
+        self.cell_tip.hide()
+        self.tree.selection_set(iid)
+        self.tree.see(iid)
+        self.tree.update_idletasks()
+        col = f"#{MONTH_COLUMNS.index(key) + 1}"
+        if not self.tree.bbox(iid, col):
+            return False
+        start = inline.start_editor(store, ent, key, month)
+        choices = None if start.choices is None else [label for _i, label in start.choices]
+
+        def commit(text: str) -> str | None:
+            return self._commit_edit(eid, key, text)
+
+        self._editor = CellEditor(
+            self.tree, iid, col,
+            text=start.text, hint=start.hint, choices=choices, editable_combo=start.editable_combo,
+            palette=self.host.appearance.palette(),
+            on_commit=commit, on_close=self._editor_closed,
+        )
+        return True
+
+    def _commit_edit(self, eid: int, key: str, text: str) -> str | None:
+        store, month = self.host.store, self.host.selected_month
+        try:
+            with self._undoable():
+                result = inline.save(
+                    store, eid, key, text, month,
+                    lambda: ask_fork(self.host.root, month, self.host.appearance),
+                )
+        except ValidationError as exc:
+            return str(exc)
+        editor = self._editor
+        if editor is not None:
+            editor.close()
+        if result.changed:
+            self.refresh()
+            self._select_entity(eid)
+        if result.message:
+            messagebox.showwarning("Same name", result.message, parent=self.host.root)
+        return None
+
+    def _editor_closed(self) -> None:
+        self._editor = None
+        if self.tree.winfo_exists():
+            self.tree.focus_set()
+
+    def _cancel_edit(self) -> None:
+        editor = getattr(self, "_editor", None)
+        if editor is not None and not editor.busy:
+            editor.cancel()
+
+    def _select_entity(self, eid: int) -> None:
+        for iid, other in self._entity_ids.items():
+            if other == eid:
+                self.tree.selection_set(iid)
+                self.tree.focus(iid)
+                self.tree.see(iid)
+                return
+
+    # -- cell tooltips (§4.0c overlap ⚠, §5.2a notes) ------------------------
+
+    def _notes_text(self, ent) -> str:
+        lines = []
+        if ent.notes and ent.notes.strip():
+            lines.append("Always: " + ent.notes.strip().splitlines()[0])
+        entry = month_entry(self.host.store, ent.id, self.host.selected_month)
+        if entry and entry["note"] and entry["note"].strip():
+            lines.append("This month: " + entry["note"].strip().splitlines()[0])
+        return "\n".join(lines)
+
+    def _hover(self, event) -> None:
+        row = self.tree.identify_row(event.y)
+        col = self.tree.identify_column(event.x)
+        notes, overlap = self._row_info.get(row, ("", ""))
+        text = notes if col == "#7" else overlap if col == "#1" else ""
+        if not text:
+            self.cell_tip.hide()
+            return
+        self.cell_tip.schedule((row, col), text, event.x, event.y)
+
+    def _selection_tip(self, _event=None) -> None:
+        sel = self.tree.selection()
+        if not sel or self._editor is not None:
+            self.cell_tip.hide()
+            return
+        notes, overlap = self._row_info.get(sel[0], ("", ""))
+        text = "\n".join(t for t in (notes, overlap) if t)
+        box = self.tree.bbox(sel[0], "#7") if text else None
+        if not box:
+            self.cell_tip.hide()
+            return
+        x, y, _w, h = box
+        self.cell_tip.schedule(("sel", sel[0]), text, x, y + h)
 
     def run_audit(self) -> None:
         """Audit the selected month; findings show in the panel below the table (§6.4)."""

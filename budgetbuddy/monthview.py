@@ -79,6 +79,7 @@ class MonthRow:
     day: int | None
     notes_glyph: str
     overlap: bool
+    overlap_with: tuple[str, ...] = ()
 
 
 def _kind_of(store: Store, entity_id: int | None) -> str | None:
@@ -123,6 +124,10 @@ def amount_for(store: Store, ent: Entity, month: str) -> int | None:
     return store.amount_in_effect(ent.id, month)
 
 
+def type_label(store: Store, ent: Entity) -> str:
+    return store.type_by_id(ent.type_id).name
+
+
 def month_entry(store: Store, entity_id: int, month: str):
     row = store.conn.execute(
         "SELECT paid, note FROM month_entries WHERE entity_id = ? AND month = ?",
@@ -149,9 +154,9 @@ def build_month(store: Store, month: str) -> dict:
     for ent in entities:
         attach_kinds(store, ent)
     shown = [e for e in entities if e.is_shown(month)]
-    name_counts: dict[str, int] = {}
+    by_name: dict[str, list[Entity]] = {}
     for e in shown:
-        name_counts[e.name.strip().casefold()] = name_counts.get(e.name.strip().casefold(), 0) + 1
+        by_name.setdefault(e.name.strip().casefold(), []).append(e)
     rows: list[MonthRow] = []
     for ent in shown:
         section = section_key(ent)
@@ -184,7 +189,12 @@ def build_month(store: Store, month: str) -> dict:
             day = ent.due_day
             pay = _name_of(store, ent.pay_from)
             detail = format_money(ent.balance or 0) if ent.balance is not None else ""
-        overlap = name_counts.get(ent.name.strip().casefold(), 0) > 1
+        overlap_with = tuple(
+            f"{o.name} ({type_label(store, o)}, from {o.start_month})"
+            for o in by_name.get(ent.name.strip().casefold(), [])
+            if o.id != ent.id
+        )
+        overlap = bool(overlap_with)
         rows.append(
             MonthRow(
                 entity=ent,
@@ -197,6 +207,7 @@ def build_month(store: Store, month: str) -> dict:
                 day=day,
                 notes_glyph=glyph,
                 overlap=overlap,
+                overlap_with=overlap_with,
             )
         )
 

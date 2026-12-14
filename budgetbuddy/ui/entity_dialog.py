@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import tkinter as tk
 from collections.abc import Callable
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from typing import Any
 
 from budgetbuddy.errors import BookError, ValidationError
-from budgetbuddy.model import Entity, Store
+from budgetbuddy.model import Entity, Store, overlap_warning
 from budgetbuddy.money import format_money
 from budgetbuddy.months import parse_month
 from budgetbuddy.ui.dialogs import (
@@ -529,22 +529,25 @@ def entity_dialog(
         try:
             data = collected()
             if entity is None:
-                store.add_entity(data)
+                saved_id = store.add_entity(data).id
             elif store.fork_needed(entity.id, data, month):
                 choice = ask_fork(win, month, appearance)
                 if choice is None:
                     return
                 if choice == "from":
-                    store.fork_entity(entity.id, month, data)
+                    saved_id = store.fork_entity(entity.id, month, data).id
                 else:
-                    store.update_entity(entity.id, data, selected_month=month)
+                    saved_id = store.update_entity(entity.id, data, selected_month=month).id
             else:
-                store.update_entity(entity.id, data, selected_month=month)
+                saved_id = store.update_entity(entity.id, data, selected_month=month).id
         except ValidationError as exc:
             store.conn.rollback()
             err.configure(text=str(exc))
             return
         saved["ok"] = True
+        warning = overlap_warning(store, saved_id)
+        if warning:
+            messagebox.showwarning("Same name", warning, parent=win)
         on_save()
         win.destroy()
 
