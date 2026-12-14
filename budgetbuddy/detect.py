@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
@@ -47,6 +48,14 @@ def _median(values: list[int]) -> int:
     # Even count: mean of the two middle values, rounded half up (§6.2).
     half = (Decimal(ordered[mid - 1]) + Decimal(ordered[mid])) / 2
     return int(half.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
+_ID_RUN = re.compile(r"\d{4,}")
+
+
+def description_key(desc: str) -> str:
+    """Grouping key: casefolded, long digit runs (reference / ID numbers) masked, spaces collapsed."""
+    return " ".join(_ID_RUN.sub("#", desc.casefold()).split())
 
 
 def _within_tolerance(amount: int, median: int, pct: str, abs_cents: int) -> bool:
@@ -109,7 +118,7 @@ def _detect_window(
         if not desc:
             leftovers.append(mem)
             continue
-        by_desc.setdefault(desc.casefold(), []).append(mem)
+        by_desc.setdefault(description_key(desc), []).append(mem)
     for key, group in by_desc.items():
         if len(group) < 2:
             leftovers.extend(group)
@@ -221,12 +230,15 @@ def _test_group(
     if len(group) < 2:
         return None
     median = _median([m.amount for m in group])
-    kept = [m for m in group if _within_tolerance(m.amount, median, pct, abs_cents)]
+    if key.startswith("d:"):
+        kept = list(group)  # same payee: amounts may vary (utilities), keep every payment
+    else:
+        kept = [m for m in group if _within_tolerance(m.amount, median, pct, abs_cents)]
     min_n = 3 if frequency == "monthly" else 2
     if len(kept) < min_n:
         return None
     kept.sort(key=lambda m: (m.post_date, m.enter_date, m.tx_guid))
-    lo, hi = (25, 35) if frequency == "monthly" else (350, 380)
+    lo, hi = (20, 40) if frequency == "monthly" else (350, 380)
     for prev, cur in itertools.pairwise(kept):
         a, b = _as_date(prev.post_date), _as_date(cur.post_date)
         if a is None or b is None:

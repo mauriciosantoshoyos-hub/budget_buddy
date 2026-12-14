@@ -144,6 +144,13 @@ class MainWindow:
         btn_month.pack(anchor="w", pady=4)
         btn_import_gc = ttk.Button(inner, text="Import from GnuCash…", command=self._import_gnucash)
         btn_import_gc.pack(anchor="w", pady=4)
+        btn_import_sheet = ttk.Button(inner, text="Import budget spreadsheet…", command=self._import_sheet)
+        btn_import_sheet.pack(anchor="w", pady=4)
+        self.tooltips.attach(
+            btn_import_sheet,
+            "Read a .ods budget with one sheet per month (January … December) and add every row: "
+            "bills, loans, cards, card charges and income, with each month's amount, Paid/Due and notes.",
+        )
         tips = self.tooltips
         tips.attach(book_entry, "SQLite GnuCash book. The app never writes to it.")
         tips.attach(btn_browse, "Choose a .gnucash SQLite book.")
@@ -336,6 +343,50 @@ class MainWindow:
             self._fail(exc)
             return
         self._data_replaced()
+
+    def _import_sheet(self) -> None:
+        from budgetbuddy.sheet_import import apply_plan, build_plan
+
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Import budget spreadsheet",
+            filetypes=[("OpenDocument spreadsheet", "*.ods"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            plan = build_plan(path)
+        except BudgetError as exc:
+            messagebox.showerror(APP_NAME, str(exc), parent=self.root)
+            return
+        kinds: dict[str, int] = {}
+        for item in plan.items:
+            kinds[item.kind] = kinds.get(item.kind, 0) + 1
+        summary = ", ".join(f"{n} {k}" for k, n in kinds.items())
+        if not messagebox.askokcancel(
+            APP_NAME,
+            f"Add {len(plan.items)} items from {plan.first} to {plan.last} ({summary})?\n\n"
+            "Items whose name already exists are kept as they are. A backup is made first. "
+            "Balances aren't in the spreadsheet: set them with Edit afterwards.",
+            parent=self.root,
+        ):
+            return
+        try:
+            if quick_check(self.conn):
+                rotate_backups(self.conn)
+            counts = apply_plan(self.store, plan)
+        except Exception as exc:  # noqa: BLE001 - roll back any failure, then report it
+            self.conn.rollback()
+            self._fail(exc)
+            return
+        self.undo.clear()
+        self.month_pane.audit.clear()
+        self.month_pane._fill_months()
+        self.month_pane.refresh()
+        self.proj_pane.refresh()
+        messagebox.showinfo(
+            APP_NAME, f"Added {counts['created']} items ({counts['reused']} already existed).", parent=self.root
+        )
 
     def _data_replaced(self) -> None:
         """JSON import / Restore backup: clear findings and redraw everything (§6.4)."""
