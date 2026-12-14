@@ -106,6 +106,18 @@ class SheetImportTests(unittest.TestCase):
         self.assertEqual(note, "5.5% Conf: 123")
         self.assertEqual(e["Netflix"].notes, "Auto pay")
 
+    def test_reset_to_empty_dump_clears_everything(self):
+        from budgetbuddy.db import load_app_data_into
+        from budgetbuddy.importdata import empty_dump
+
+        apply_plan(self.store, build_plan(self.path))
+        load_app_data_into(self.store.conn, empty_dump())
+        self.store.conn.commit()
+        self.assertEqual(self.store.entities(), [])
+        for table in ("amount_history", "month_entries"):
+            self.assertEqual(self.store.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+        self.assertTrue(self.store.types())  # default types come back
+
     def test_reimport_does_not_duplicate(self):
         apply_plan(self.store, build_plan(self.path))
         n = len(self.store.entities())

@@ -22,7 +22,7 @@ from budgetbuddy.db import (
     rotate_backups,
 )
 from budgetbuddy.errors import BudgetError
-from budgetbuddy.importdata import validated_dump
+from budgetbuddy.importdata import empty_dump, validated_dump
 from budgetbuddy.model import Store
 from budgetbuddy.money import format_money
 from budgetbuddy.prefs import MAX_TEXT_SIZE, MIN_TEXT_SIZE, save_prefs
@@ -140,6 +140,11 @@ class MainWindow:
         btn_import.pack(anchor="w", pady=4)
         btn_restore = ttk.Button(inner, text="Restore backup…", command=self._restore_backup)
         btn_restore.pack(anchor="w", pady=4)
+        btn_reset = ttk.Button(inner, text="Reset all data…", command=self._reset_all)
+        btn_reset.pack(anchor="w", pady=4)
+        self.tooltips.attach(
+            btn_reset, "Delete every item, amount, status and note and start empty. A backup is made first."
+        )
         btn_month = ttk.Button(inner, text="Change start month…", command=self._change_start_month)
         btn_month.pack(anchor="w", pady=4)
         btn_import_gc = ttk.Button(inner, text="Import from GnuCash…", command=self._import_gnucash)
@@ -305,6 +310,34 @@ class MainWindow:
             if healthy:
                 rotate_backups(self.conn)
             load_app_data_into(self.conn, migrated)
+            self.conn.commit()
+            self.undo.clear()
+            self.store = Store(self.conn)
+        except Exception as exc:  # noqa: BLE001 - roll back any failure, then report it
+            self.conn.rollback()
+            self._fail(exc)
+            return
+        self._data_replaced()
+
+    def _reset_all(self) -> None:
+        healthy = quick_check(self.conn)
+        backup_note = (
+            "A backup is made first (Settings → Restore backup… brings it back)."
+            if healthy
+            else "The database failed an integrity check, so no backup can be made."
+        )
+        if not messagebox.askyesno(
+            APP_NAME,
+            "Delete ALL items, amounts, Paid/Due and notes and start empty?\n\n" + backup_note,
+            icon="warning",
+            default="no",
+            parent=self.root,
+        ):
+            return
+        try:
+            if healthy:
+                rotate_backups(self.conn)
+            load_app_data_into(self.conn, empty_dump())
             self.conn.commit()
             self.undo.clear()
             self.store = Store(self.conn)

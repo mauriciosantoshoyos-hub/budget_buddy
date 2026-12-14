@@ -122,3 +122,16 @@ def create_new_db_on(conn: sqlite3.Connection) -> None:
 
     _apply_schema(conn)
     conn.commit()
+
+
+def empty_dump() -> dict:
+    """App data of a brand-new database (used by Reset all data)."""
+    from budgetbuddy.db import dump_app_data
+
+    memory = sqlite3.connect(":memory:")
+    memory.row_factory = sqlite3.Row
+    try:
+        create_new_db_on(memory)
+        return dump_app_data(memory)
+    finally:
+        memory.close()
