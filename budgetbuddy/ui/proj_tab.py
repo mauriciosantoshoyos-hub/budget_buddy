@@ -63,6 +63,11 @@ class ProjPane:
             self.btn_whatif,
             "Try different amounts and balances against the baseline. Nothing is saved until Apply.",
         )
+        self.summary_var = tk.StringVar()
+        self.summary = ttk.Label(self.tab, textvariable=self.summary_var, justify="left")
+        self.summary.pack(fill="x", pady=(6, 0))
+        self.summary.bind("<Configure>", lambda e: self.summary.configure(wraplength=max(200, e.width - 8)))
+        host.tooltips.attach(self.summary, "Totals over the whole horizon, from the same day-by-day run as the charts.")
         panes = ttk.PanedWindow(self.tab, orient=tk.VERTICAL)
         panes.pack(fill="both", expand=True, pady=(6, 0))
         charts = ttk.Frame(panes)
@@ -71,6 +76,32 @@ class ProjPane:
         self.chart_debt = ChartCanvas(charts, host.appearance, title="Total debt", height=150)
         self.chart_debt.pack(fill="both", expand=True)
         panes.add(charts, weight=3)
+        by_month = ttk.Frame(panes)
+        ttk.Label(by_month, text="By month").pack(anchor="w")
+        month_hold, self.month_tree = payoff_table(
+            by_month,
+            (
+                ("month", "Month", 80, "w"),
+                ("income", "Income", 100, "e"),
+                ("bills", "Bills", 110, "e"),
+                ("debt_paid", "Debt paid", 110, "e"),
+                ("net", "Net", 100, "e"),
+                ("charged", "On cards", 110, "e"),
+                ("interest", "Interest", 90, "e"),
+                ("checking_low", "Low", 110, "e"),
+                ("checking_end", "Checking", 110, "e"),
+                ("debt_end", "Debt", 120, "e"),
+            ),
+            height=6,
+        )
+        month_hold.pack(fill="both", expand=True)
+        host.tooltips.attach(
+            self.month_tree,
+            "Bills = paid from checking. On cards = charged to cards. Net = income − bills − debt paid. "
+            "Low / Checking = lowest and month-end total checking. Debt = month-end card + loan balances. "
+                        "Red rows: checking goes below $0 that month.",
+        )
+        panes.add(by_month, weight=2)
         lower = ttk.Frame(panes)
         lower.columnconfigure(0, weight=1)
         lower.columnconfigure(1, weight=1)
@@ -87,9 +118,17 @@ class ProjPane:
                 ("name", "Name", 150, "w"),
                 ("balance", "Balance", 110, "e"),
                 ("apr", "APR", 70, "e"),
-                ("payment", "Payment", 110, "e"),
-                ("payoff", "Payoff", 190, "w"),
+                ("payment", "Payment", 100, "e"),
+                ("payoff", "Payoff", 150, "w"),
+                ("left", "Months", 85, "e"),
+                ("int_mo", "Int./mo", 90, "e"),
+                ("int_total", "Total int.", 120, "e"),
             ),
+        )
+        host.tooltips.attach(
+            self.payoff_tree,
+            "Months: payments left. Int./mo: interest in the first projected month. Total int.: interest "
+            "until the balance reaches $0 (— when it never does).",
         )
         pay_hold.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
         panes.add(lower, weight=2)
@@ -147,6 +186,27 @@ class ProjPane:
         self.warn.delete("1.0", "end")
         self.warn.insert("1.0", "\n".join(w.message for w in sim.warnings) or "No warnings.")
         self.warn.configure(state="disabled")
+        self._fill_summary(sim)
+        self.month_tree.tag_configure("negative", foreground=self.host.appearance.palette()["warn"])
+        self.month_tree.delete(*self.month_tree.get_children())
+        for row in sim.months:
+            self.month_tree.insert(
+                "",
+                "end",
+                values=(
+                    row.month,
+                    format_money(row.income),
+                    format_money(row.bills),
+                    format_money(row.debt_paid),
+                    format_money(row.net),
+                    format_money(row.charged),
+                    format_money(row.interest),
+                    format_money(row.checking_low),
+                    format_money(row.checking_end),
+                    format_money(row.debt_end),
+                ),
+                tags=("negative",) if row.checking_low < 0 else (),
+            )
         self.payoff_tree.delete(*self.payoff_tree.get_children())
         for p in sim.payoff:
             self.payoff_tree.insert(
@@ -158,5 +218,31 @@ class ProjPane:
                     f"{p.apr}%",
                     "" if p.payment is None else format_money(p.payment),
                     p.text,
+                    "" if p.months_left is None else str(p.months_left),
+                    format_money(p.interest_month),
+                    "—" if p.interest_total is None else format_money(p.interest_total),
                 ),
             )
+
+    def _fill_summary(self, sim) -> None:
+        rows = sim.months
+        if not rows:
+            self.summary_var.set("")
+            return
+        income = sum(r.income for r in rows)
+        out = sum(r.bills + r.debt_paid for r in rows)
+        interest = sum(r.interest for r in rows)
+        low = min(rows, key=lambda r: r.checking_low)
+        debt_change = rows[-1].debt_end - sim.start_debt
+        paid_off = [p.name for p in sim.payoff if p.months_left and p.text <= rows[-1].month]
+        parts = [
+            (f"Over {len(rows)} months: income {format_money(income)}, out {format_money(out)}, "
+            f"interest {format_money(interest)}."),
+            (f"Checking {format_money(sim.start_checking)} → {format_money(rows[-1].checking_end)} "
+            f"(lowest {format_money(low.checking_low)} in {low.month})."),
+            (f"Debt {format_money(sim.start_debt)} → {format_money(rows[-1].debt_end)} "
+            f"({'down' if debt_change <= 0 else 'up'} {format_money(abs(debt_change))})."),
+        ]
+        if paid_off:
+            parts.append("Paid off in this horizon: " + ", ".join(paid_off) + ".")
+        self.summary_var.set("  ".join(parts))

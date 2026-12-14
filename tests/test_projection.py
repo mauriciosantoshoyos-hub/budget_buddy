@@ -38,6 +38,32 @@ class ProjectionTests(unittest.TestCase):
         sim=simulate(self.store,'2999-12',2,payoff=False); self.assertEqual(sim.points[0].checking[c.id],1000); self.assertEqual(sim.points[-1].month,'3000-01')
     def test_horizon_includes_start_month(self):
         self.checking(); sim=simulate(self.store,'2026-01',3,payoff=False); self.assertEqual({p.month for p in sim.points},{'2026-01','2026-02','2026-03'})
+    def test_month_summary_money_flow(self):
+        c=self.checking(balance=50000)
+        self.store.add_entity({'type_id':self._type('Monthly Income').id,'name':'Pay','start_month':'2026-01','amount':300000,'deposit_day':15,'deposit_to':c.id})
+        self.store.add_entity({'type_id':self._type('Monthly Expense').id,'name':'Bill','start_month':'2026-01','amount':80000,'due_day':1,'pay_from':c.id})
+        card=self.store.add_entity({'type_id':self._type('Credit Card').id,'name':'Card','start_month':'2026-01','balance':0,'balance_as_of':'2026-01','apr':'0','due_day':20,'pay_from':c.id,'amount':None})
+        self.store.add_entity({'type_id':self._type('Monthly Expense').id,'name':'Netflix','start_month':'2026-01','amount':1500,'due_day':5,'pay_from':card.id})
+        self.store.add_entity({'type_id':self._type('Loan').id,'name':'Car','start_month':'2026-01','balance':120000,'balance_as_of':'2026-01','apr':'12','due_day':10,'pay_from':c.id,'amount':50000})
+        sim=simulate(self.store,'2026-01',2)
+        jan,feb=sim.months
+        self.assertEqual((jan.month,jan.income,jan.bills,jan.charged),('2026-01',300000,80000,1500))
+        self.assertEqual(jan.interest,1200)  # 1% of the loan
+        self.assertEqual(jan.debt_paid,50000+1500)  # loan payment + card statement in full
+        self.assertEqual(jan.net,300000-80000-51500)
+        self.assertEqual(jan.checking_low,50000-80000-50000)  # after bill and loan, before pay
+        self.assertEqual(jan.checking_end,50000+jan.net)
+        self.assertEqual(jan.debt_end,120000+1200-50000)
+        self.assertEqual(feb.checking_end,jan.checking_end+feb.net)
+        self.assertEqual((sim.start_checking,sim.start_debt),(50000,120000))
+        car=next(x for x in sim.payoff if x.name=='Car')
+        self.assertEqual((car.months_left,car.interest_month),(3,1200))
+        self.assertEqual(car.interest_total,1200+712+219)
+    def test_payoff_never_has_no_interest_total(self):
+        c=self.checking(balance=100000)
+        self.store.add_entity({'type_id':self._type('Loan').id,'name':'Big','start_month':'2026-01','balance':1000000,'balance_as_of':'2026-01','apr':'12','due_day':1,'pay_from':c.id,'amount':5000})
+        big=simulate(self.store,'2026-01',1).payoff[0]
+        self.assertTrue(big.text.startswith('Never')); self.assertIsNone(big.interest_total); self.assertIsNone(big.months_left)
     def test_card_first_month_interest_rule(self):
         c=self.checking(balance=100000); card=self.store.add_entity({'type_id':self._type('Credit Card').id,'name':'Card','start_month':'2026-01','balance':10000,'balance_as_of':'2026-01','apr':'12','due_day':1,'pay_from':c.id,'amount':0})
         # Override is zero, no charge: first-month interest is charged.
