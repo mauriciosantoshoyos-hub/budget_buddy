@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass, field
 from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
 
 from budgetbuddy.gnucash import Book
 from budgetbuddy.model import Store
@@ -43,7 +44,9 @@ def _median(values: list[int]) -> int:
     mid = n // 2
     if n % 2:
         return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) // 2
+    # Even count: mean of the two middle values, rounded half up (§6.2).
+    half = (Decimal(ordered[mid - 1]) + Decimal(ordered[mid])) / 2
+    return int(half.quantize(Decimal(1), rounding=ROUND_HALF_UP))
 
 
 def _within_tolerance(amount: int, median: int, pct: str, abs_cents: int) -> bool:
@@ -128,10 +131,10 @@ def _detect_window(
 
 def _members(book: Book, start_day: str, end_day: str) -> list[Member]:
     rows = book.conn.execute(
-        """SELECT t.guid AS tx, t.post_date, t.enter_date, t.description,
+        """SELECT t.guid AS tx, local_date(t.post_date) AS post_date, t.enter_date, t.description,
                   s.guid AS split_guid, s.account_guid, s.quantity_num, s.quantity_denom
            FROM transactions t JOIN splits s ON s.tx_guid = t.guid
-           WHERE replace(substr(t.post_date, 1, 10), '-', '') BETWEEN ? AND ?""",
+           WHERE replace(local_date(t.post_date), '-', '') BETWEEN ? AND ?""",
         (start_day, end_day),
     ).fetchall()
     by_tx: dict[str, list] = {}
@@ -145,8 +148,8 @@ def _members(book: Book, start_day: str, end_day: str) -> list[Member]:
         if counter is None:
             continue
         acc = book.account(counter["account_guid"])
-        if acc is None or acc.hidden or acc.placeholder:
-            continue
+        if acc is None or acc.hidden or acc.placeholder or book.is_foreign(acc):
+            continue  # §6.2: foreign, placeholder or hidden counter accounts are excluded
         if acc.account_type not in {"INCOME", "EXPENSE"}:
             continue
         source = _pick_split(book, splits, {"BANK", "CREDIT", "LIABILITY"})

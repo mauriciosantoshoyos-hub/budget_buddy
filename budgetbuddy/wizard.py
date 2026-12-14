@@ -34,7 +34,7 @@ def account_summary(book: Book, guid: str, month: str) -> dict:
     ).fetchone() is not None
     on_day1 = book.conn.execute(
         """SELECT COUNT(DISTINCT t.guid) FROM splits s JOIN transactions t ON t.guid = s.tx_guid
-           WHERE s.account_guid = ? AND s.quantity_num != 0 AND substr(t.post_date, 1, 10) = ?""",
+           WHERE s.account_guid = ? AND s.quantity_num != 0 AND local_date(t.post_date) = ?""",
         (guid, day1),
     ).fetchone()[0]
     return {"balance": book.balance_on(guid, month), "used": used, "day1_count": int(on_day1)}
@@ -55,11 +55,11 @@ def debt_defaults(book: Book, guid: str, month: str) -> dict:
     if acct is None:
         return {}
     rows = book.conn.execute(
-        """SELECT t.guid AS tx, t.post_date, s.quantity_num, s.quantity_denom, s.account_guid, s.guid AS split
+        """SELECT t.guid AS tx, local_date(t.post_date) AS post_date, s.quantity_num, s.quantity_denom, s.account_guid, s.guid AS split
            FROM transactions t JOIN splits s ON s.tx_guid = t.guid
            WHERE t.guid IN (SELECT tx_guid FROM splits WHERE account_guid = ? AND quantity_num > 0)
-             AND replace(substr(t.post_date, 1, 10), '-', '') >= ?
-             AND replace(substr(t.post_date, 1, 10), '-', '') < ?
+             AND replace(local_date(t.post_date), '-', '') >= ?
+             AND replace(local_date(t.post_date), '-', '') < ?
            ORDER BY t.post_date DESC, t.guid""",
         (guid, low, high),
     ).fetchall()
@@ -108,6 +108,12 @@ def import_book_accounts(
         chosen.append(acc)
     banks = [a for a in chosen if a.account_type == "BANK"]
     debts = [a for a in chosen if a.account_type in {"CREDIT", "LIABILITY"}]
+    for acc in debts:  # refuse before writing anything
+        if GNUCASH_KIND[acc.account_type] != "loan":
+            continue
+        given = details.get(acc.guid, {}).get("amount")
+        if given in (None, "") and debt_defaults(book, acc.guid, month).get("payment") is None:
+            raise ValidationError(f"{acc.name}: Payment is required.")
     created: list[Entity] = []
     pay_from = _account_id(store, month, None, ("checking",))
     for acc in banks:
@@ -146,7 +152,9 @@ def import_book_accounts(
         if kind == "card":
             fields["amount"] = None
         else:
-            fields["amount"] = det.get("amount", det.get("payment", 0))
+            fields["amount"] = det.get("amount", det.get("payment"))
+            if fields["amount"] is None:  # no detected payment and none entered
+                raise ValidationError(f"{acc.name}: Payment is required.")
         created.append(store.add_entity(fields))
     return created
 

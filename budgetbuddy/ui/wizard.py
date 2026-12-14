@@ -273,7 +273,10 @@ def _step1_details(host, win, book, month: str, picked) -> None:
         pay.grid(row=r, column=4, padx=4)
         amt = ttk.Entry(body, width=12)
         if kind == "loan":
-            amt.insert(0, f"{d.get('payment', 0) / 100:.2f}")
+            if d.get("payment") is not None:
+                amt.insert(0, f"{d['payment'] / 100:.2f}")
+            else:  # nothing detected: the user must type it
+                host.tooltips.attach(amt, "No payment found in the book — enter the monthly payment.")
         else:
             amt.insert(0, "Auto")
             amt.state(["disabled"])
@@ -295,6 +298,8 @@ def _step1_details(host, win, book, month: str, picked) -> None:
             det["pay_from" if isinstance(val, int) else "pay_from_guid"] = val
             if kind == "loan":
                 try:
+                    if not amt.get().strip():
+                        raise ValidationError("Payment is required.")
                     det["amount"] = parse_money(amt.get())
                 except ValidationError as exc:
                     err.configure(text=f"Payment: {exc}")

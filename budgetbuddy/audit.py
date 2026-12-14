@@ -37,7 +37,7 @@ class AuditResult:
     not_linked: int
 
 def _splits(book, start, end):
-    rows=book.conn.execute("""SELECT t.guid tx,t.post_date,t.enter_date,t.description,s.guid split,s.account_guid,s.quantity_num,s.quantity_denom FROM transactions t JOIN splits s ON s.tx_guid=t.guid WHERE replace(substr(t.post_date,1,10),'-','') BETWEEN ? AND ? ORDER BY t.guid,s.guid""",(start,end)).fetchall()
+    rows=book.conn.execute("""SELECT t.guid tx,local_date(t.post_date) post_date,t.enter_date,t.description,s.guid split,s.account_guid,s.quantity_num,s.quantity_denom FROM transactions t JOIN splits s ON s.tx_guid=t.guid WHERE replace(local_date(t.post_date),'-','') BETWEEN ? AND ? ORDER BY t.guid,s.guid""",(start,end)).fetchall()
     groups={}
     for r in rows:
         a=book.account(r['account_guid'])

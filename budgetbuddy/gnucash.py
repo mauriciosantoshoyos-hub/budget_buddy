@@ -6,6 +6,7 @@ import os
 import sqlite3
 import tempfile
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -24,12 +25,36 @@ def describe_unreadability(path: str | Path | None) -> str | None:
     return None
 
 
+def local_date(post_date: str | None) -> str | None:
+    """A book ``post_date`` (stored in UTC) as the local ``YYYY-MM-DD`` (§6.1).
+
+    GnuCash writes ``YYYY-MM-DD HH:MM:SS`` in UTC (older books may append a
+    ``+0000``-style offset); a bare date is taken as already local.
+    """
+    if not post_date:
+        return None
+    raw = str(post_date).strip()
+    if len(raw) <= 10:
+        return raw[:10]
+    try:
+        moment = datetime.strptime(raw[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return raw[:10]
+    offset = raw[19:].strip()
+    tz = UTC
+    if len(offset) == 5 and offset[0] in "+-" and offset[1:].isdigit():
+        sign = -1 if offset[0] == "-" else 1
+        tz = timezone(sign * timedelta(hours=int(offset[1:3]), minutes=int(offset[3:5])))
+    return moment.replace(tzinfo=tz).astimezone().strftime("%Y-%m-%d")
+
+
 def _open_sqlite(path: Path) -> sqlite3.Connection:
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     except sqlite3.Error as exc:
         raise BookError(f"Can't read book: {exc}") from exc
     conn.row_factory = sqlite3.Row
+    conn.create_function("local_date", 1, local_date, deterministic=True)
     names = {
         r[0]
         for r in conn.execute(
@@ -164,6 +189,10 @@ class Book:
     def account(self, guid: str) -> BookAccount | None:
         return self._accounts.get(guid)
 
+    def is_foreign(self, acc: BookAccount) -> bool:
+        """True if ``acc`` is in a commodity other than the book's currency (§6.1)."""
+        return bool(self.currency and acc.commodity_guid and acc.commodity_guid != self.currency)
+
     def eligible(self, kind: str) -> list[BookAccount]:
         want = {
             "checking": {"BANK"},
@@ -174,8 +203,8 @@ class Book:
         }[kind]
         return [
             a
-            for a in self._accounts.values()
-            if a.account_type in want and not a.hidden and not a.placeholder
+            for a in self.accounts()
+            if a.account_type in want and not a.hidden and not a.placeholder and not self.is_foreign(a)
         ]
 
     def step1_accounts(self) -> list[BookAccount]:
@@ -185,6 +214,7 @@ class Book:
             if a.account_type in {"BANK", "CREDIT", "LIABILITY"}
             and not a.hidden
             and not a.placeholder
+            and not self.is_foreign(a)
         ]
 
     def balance_on(self, guid: str, month: str) -> int:
@@ -195,7 +225,7 @@ class Book:
             """SELECT s.quantity_num, s.quantity_denom
                FROM splits s JOIN transactions t ON t.guid = s.tx_guid
                WHERE s.account_guid = ?
-                 AND replace(substr(t.post_date, 1, 10), '-', '') < ?""",
+                 AND replace(local_date(t.post_date), '-', '') < ?""",
             (guid, cutoff),
         ).fetchall()
         cents = self.summed_quantity_cents([(r[0], r[1]) for r in rows])
