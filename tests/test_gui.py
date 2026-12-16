@@ -5,6 +5,12 @@ import unittest
 from budgetbuddy.prefs import default_prefs
 
 
+def _walk(widget):
+    yield widget
+    for child in widget.winfo_children():
+        yield from _walk(child)
+
+
 def _has_display() -> bool:
     if not os.environ.get("DISPLAY"):
         return False
@@ -259,6 +265,62 @@ class GuiTests(unittest.TestCase):
         pane.empty_go.invoke()
         self.assertEqual(self.win.selected_month, "2027-12")
         self.assertFalse(pane.empty_hint.winfo_manager())
+
+    def test_biweekly_button_calculates_and_recalculates(self):
+        store = self.win.store
+        tid = {t.name: t.id for t in store.types()}
+        chk = store.add_entity({"type_id": tid["Checking Account"], "name": "Checking", "start_month": "2026-01",
+                                "balance": "100", "balance_as_of": "2026-01"})
+        pay = store.add_entity({"type_id": tid["Monthly Income"], "name": "Paycheck", "start_month": "2026-01",
+                                "amount": "2000", "deposit_day": 1, "deposit_to": chk.id})
+        pane = self.win.month_pane
+        pane.refresh()
+        iid = {v: k for k, v in pane._entity_ids.items()}
+        pane.tree.selection_set(iid[chk.id])
+        self.root.update()
+        self.assertTrue(pane.btn_pay.instate(["disabled"]))  # checking: not a paycheck
+        pane.tree.selection_set(iid[pay.id])
+        self.root.update()
+        self.assertFalse(pane.btn_pay.instate(["disabled"]))
+
+        def run(amount):
+            seen = {}
+
+            def fill():
+                win = [w for w in self.root.winfo_children() if w.winfo_class() == "Toplevel"][-1]
+                seen["first"], seen["every"] = win.vars["first"].get(), win.vars["every"].get()
+                win.vars["amount"].set(amount)
+                btn = [b for b in _walk(win) if b.winfo_class() == "TButton" and b.cget("text") == "Calculate"]
+                btn[0].invoke()
+
+            self.root.after(50, fill)
+            pane.btn_pay.invoke()  # blocks until the dialog closes
+            self.root.update()
+            self.assertEqual(seen, {"first": "2026-01-01", "every": "15"})
+
+        def income_rows():
+            from budgetbuddy.monthview import build_month
+
+            rows = build_month(store, self.win.selected_month or "")["rows"]["income"]
+            return [(r.entity.name, r.day, r.amount_cents) for r in rows]
+
+        run("1000")
+        self.assertEqual(income_rows(),
+                         [("Paycheck", 1, 100000), ("Paycheck 2", 16, 100000), ("Paycheck 3", 31, 100000)])
+        self.assertIn("Income $3,000.00", pane.totals_var.get())
+        labels = [w for w in pane.totals_var.get().split() if w[0].isalpha()]
+        self.assertEqual(labels, ["Checking", "Income", "Expenses", "Paid", "Due", "Left", "over", "End", "checking"])
+        self.assertTrue(pane.totals_var.get().endswith("End checking $3,100.00"))  # $100 + $3,000 income
+        self.assertTrue(pane.totals_var.get().startswith("Checking $100.00"))
+        self.assertEqual(self._rows(), 4)  # Checking + 3 paychecks, all on screen
+        self.assertIsNotNone(pane._selected_entity_id())  # a series row stays selected
+        self.assertFalse(pane.btn_pay.instate(["disabled"]))
+        run("1100")  # re-trigger with a new amount
+        self.assertEqual([r[2] for r in income_rows()], [110000] * 3)
+        self.win.undo.undo()
+        self.assertEqual([r[2] for r in income_rows()], [100000] * 3)
+        self.win.undo.undo()
+        self.assertEqual(income_rows(), [("Paycheck", 1, 200000)])
 
     def test_wizard_card_details_step(self):
         import tkinter as tk

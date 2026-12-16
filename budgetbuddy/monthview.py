@@ -134,13 +134,21 @@ def card_charges_total(store: Store, card_id: int, month: str) -> int:
 
 def amount_for(store: Store, ent: Entity, month: str) -> int | None:
     if ent.kind == "checking":
-        return ent.balance
+        from budgetbuddy.projection import balance_at
+
+        return balance_at(store, ent, month)
     if ent.kind == "card":
         stored = store.amount_in_effect(ent.id, month)
         if stored is None:
             return card_charges_total(store, ent.id, month)
         return stored
     return store.amount_in_effect(ent.id, month)
+
+
+def _balance_detail(ent: Entity, month: str, carried: bool) -> str:
+    if not ent.balance_as_of:
+        return ""
+    return f"carried from {ent.balance_as_of}" if carried else f"as of {ent.balance_as_of}"
 
 
 def type_label(store: Store, ent: Entity) -> str:
@@ -169,6 +177,10 @@ def status_text(store: Store, ent: Entity, month: str, amount: int | None) -> st
 
 
 def build_month(store: Store, month: str) -> dict:
+    from budgetbuddy.projection import payments_made, rolled_balances
+
+    rolled = rolled_balances(store, month)  # account balances carried forward to this month
+    capped = payments_made(store, month)  # loan/card payments bigger than what's owed
     entities = store.entities()
     for ent in entities:
         attach_kinds(store, ent)
@@ -181,7 +193,10 @@ def build_month(store: Store, month: str) -> dict:
         section = section_key(ent)
         if section is None:
             continue
-        amount = amount_for(store, ent, month)
+        amount = rolled.get(ent.id, ent.balance) if ent.kind == "checking" else amount_for(store, ent, month)
+        set_amount = amount
+        if ent.id in capped:  # can't pay more than the card or loan owes
+            amount = capped[ent.id]
         auto = card_charges_total(store, ent.id, month) if ent.kind == "card" else None
         entry = month_entry(store, ent.id, month)
         always = bool(ent.notes)
@@ -190,7 +205,7 @@ def build_month(store: Store, month: str) -> dict:
         if ent.kind == "checking":
             day = None
             pay = ""
-            detail = f"as of {ent.balance_as_of}" if ent.balance_as_of else ""
+            detail = _balance_detail(ent, month, ent.id in rolled)
         elif ent.kind == "income":
             day = ent.deposit_day
             pay = _name_of(store, ent.deposit_to)
@@ -204,10 +219,15 @@ def build_month(store: Store, month: str) -> dict:
             pay = _name_of(store, ent.pay_from)
             auto_amt = auto or 0
             detail = f"auto {format_money(auto_amt)}"
+            if ent.id in capped:
+                detail += f" · owes {format_money(amount or 0)} of {format_money(set_amount or 0)}"
         else:
             day = ent.due_day
             pay = _name_of(store, ent.pay_from)
-            detail = format_money(ent.balance or 0) if ent.balance is not None else ""
+            bal = rolled.get(ent.id, ent.balance)
+            detail = format_money(bal) if bal is not None else ""
+            if ent.id in capped:
+                detail += f" · last payment {format_money(amount or 0)}"
         overlap_with = tuple(
             f"{o.name} ({type_label(store, o)}, from {o.start_month})"
             for o in by_name.get(ent.name.strip().casefold(), [])
@@ -275,6 +295,8 @@ def build_month(store: Store, month: str) -> dict:
         "due": due,
         "left_over": income - expenses,
         "checking": sum_amounts("checking"),
+        "end_checking": sum_amounts("checking") + income - expenses,  # if everything is paid as shown
+        "spent_from_checking": sum_amounts("spent_from_checking"),
         "credit_cards": sum_amounts("credit_cards"),
         "loans": sum_amounts("loans"),
         "charged_to_cards": sum_amounts("charged_to_cards"),

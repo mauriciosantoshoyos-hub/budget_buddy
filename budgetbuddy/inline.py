@@ -64,8 +64,11 @@ def start_editor(store: Store, ent: Entity, column: str, month: str) -> Editor:
     if column == "name":
         return Editor(ent.name)
     if column == "amount":
-        if ent.kind == "checking":
-            return Editor("" if ent.balance is None else format_money(ent.balance))
+        if ent.kind == "checking":  # the balance carried forward to this month
+            from budgetbuddy.projection import balance_at
+
+            bal = balance_at(store, ent, month)
+            return Editor("" if bal is None else format_money(bal))
         stored = store.amount_in_effect(ent.id, month)
         if ent.kind == "card":
             from budgetbuddy.monthview import card_charges_total
@@ -163,8 +166,10 @@ def _save_amount(store: Store, ent: Entity, text: str, month: str) -> bool:
         if not text:
             raise ValidationError("Balance is required.")
         value = parse_money(text, allow_negative=True)
-        if value == ent.balance and ent.balance_as_of == month:
-            return False
+        from budgetbuddy.projection import balance_at
+
+        if value == balance_at(store, ent, month):
+            return False  # unchanged: keep the as-of month it's carried from
         store.update_entity(ent.id, {"balance": value, "balance_as_of": month}, selected_month=month)
         return True
     stored = store.amount_in_effect(ent.id, month)

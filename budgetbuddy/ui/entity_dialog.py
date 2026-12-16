@@ -9,7 +9,7 @@ from typing import Any
 
 from budgetbuddy.errors import BookError, ValidationError
 from budgetbuddy.model import Entity, Store, overlap_warning
-from budgetbuddy.money import format_money
+from budgetbuddy.money import format_money, parse_money
 from budgetbuddy.months import parse_month
 from budgetbuddy.ui.dialogs import (
     attach_dialog_tips,
@@ -229,6 +229,108 @@ def deactivate_dialog(parent: tk.Misc, store: Store, entity: Entity, month: str,
     fit_dialog(win, body, min_width=440)
     entry.focus_set()
     entry.select_range(0, "end")
+    wait_modal(parent, win)
+
+
+def paycheck_dialog(
+    parent: tk.Misc, store: Store, entity: Entity, month: str, appearance, on_save: Callable[[], None]
+) -> None:
+    """Bi-weekly paychecks: build income rows from the first paycheck's month to a final month."""
+    from dataclasses import replace
+    from datetime import date
+
+    from budgetbuddy import paychecks
+
+    start = paychecks.defaults(store, entity, month)
+    win = tk.Toplevel(parent)
+    win.title(f"Bi-weekly paychecks — {start.base}")
+    appearance.style_widget(win)
+    win.transient(parent)  # type: ignore[arg-type]
+    body, row = dialog_shell(win, appearance)
+    ttk.Label(
+        body,
+        text=(
+            "Starting in the first paycheck's month, each paycheck of a month gets its own income row. "
+            "Going month by month to the final month, rows move to the new day, and a third row appears "
+            "only when three paychecks land in a month. After the final month the rows carry on. "
+            "Run it again any time to recalculate."
+        ),
+        wraplength=460,
+        justify="left",
+    ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+    win.vars = {}  # type: ignore[attr-defined]
+    entries = {}
+    fields = (
+        ("first", "First paycheck (YYYY-MM-DD)", start.first.isoformat()),
+        ("amount", "Amount per paycheck", _plain_money(start.amount)),
+        ("every", "Days between paychecks", str(start.every)),
+        ("final", "Final month (YYYY-MM)", start.final),
+    )
+    for i, (key, label, value) in enumerate(fields, start=1):
+        ttk.Label(body, text=label).grid(row=i, column=0, sticky="w", padx=(0, 10), pady=2)
+        var = win.vars[key] = tk.StringVar(value=value)  # type: ignore[attr-defined]
+        entries[key] = ttk.Entry(body, textvariable=var, width=14)
+        entries[key].grid(row=i, column=1, sticky="w", pady=2)
+    preview = ttk.Label(body, text="", wraplength=460, justify="left")
+    preview.grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
+    warn = _error_label(body, appearance)
+    warn.grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+    def read() -> paychecks.Plan:
+        v = {k: var.get().strip() for k, var in win.vars.items()}  # type: ignore[attr-defined]
+        try:
+            first = date.fromisoformat(v["first"])
+        except ValueError:
+            raise ValidationError("First paycheck must be a date like 2027-01-02.") from None
+        try:
+            every = int(v["every"])
+        except ValueError:
+            raise ValidationError("Days between paychecks must be a whole number.") from None
+        return replace(
+            start,
+            first=first,
+            amount=parse_money(v["amount"], allow_negative=False),
+            every=every,
+            final=parse_month(v["final"]),
+        )
+
+    def update_preview(*_a) -> None:
+        try:
+            text = paychecks.describe(store, read())
+        except ValidationError as exc:
+            preview.configure(text="")
+            warn.configure(text=str(exc))
+            return
+        warn.configure(text="")
+        preview.configure(text=text)
+
+    for var in win.vars.values():  # type: ignore[attr-defined]
+        var.trace_add("write", update_preview)
+    update_preview()
+
+    def save() -> None:
+        try:
+            paychecks.apply_plan(store, read())
+        except ValidationError as exc:
+            warn.configure(text=str(exc))
+            return
+        on_save()
+        win.destroy()
+
+    btn_save, btn_cancel, _ = _buttons(row, ("Calculate", save), win.destroy)
+    attach_dialog_tips(
+        win,
+        [
+            (entries["first"], "Date of the first paycheck; rows start in its month."),
+            (entries["every"], "15 by default; 14 is a strict every-other-week schedule."),
+            (entries["final"], "Last month adjusted; later months keep its days."),
+            (btn_save, "Build the rows (Ctrl+Enter)."),
+            (btn_cancel, "Cancel (Escape)."),
+        ],
+    )
+    bind_dialog_keys(win, save, win.destroy)
+    fit_dialog(win, body, min_width=500)
+    entries["amount"].focus_set()
     wait_modal(parent, win)
 
 

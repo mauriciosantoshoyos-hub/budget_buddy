@@ -7,7 +7,13 @@ from dataclasses import dataclass
 from budgetbuddy.errors import ValidationError
 from budgetbuddy.model import Store
 from budgetbuddy.money import format_money, parse_money
-from budgetbuddy.projection import ScratchStore, _in_range, _month_at, _shown
+from budgetbuddy.projection import (
+    ScratchStore,
+    _in_range,
+    _month_at,
+    _shown,
+    rolled_balances,
+)
 
 
 @dataclass
@@ -48,9 +54,11 @@ def rows(store: Store, start: str, horizon: int) -> list[WhatIfRow]:
             ).fetchone()[0]
             note = f"a later change from {later} still applies" if later and later <= last else ""
             out.append(WhatIfRow(e.id, e.name, e.kind, "amount", eff, store.amount_in_effect(e.id, eff), note))
+    rolled = {m: rolled_balances(store, m) for m in {max(start, e.start_month) for e in store.entities()}}
     for e in sorted(store.entities(), key=lambda x: (order.get(x.kind, 9), x.name.casefold(), x.id)):
         if e.kind in ("checking", "loan", "card") and any(_in_range(e, m) for m in months):
-            out.append(WhatIfRow(e.id, e.name, e.kind, "balance", max(start, e.start_month), e.balance or 0))
+            eff = max(start, e.start_month)  # balance carried forward to that month
+            out.append(WhatIfRow(e.id, e.name, e.kind, "balance", eff, rolled[eff].get(e.id, e.balance or 0)))
     return out
 
 
@@ -88,8 +96,8 @@ def apply(store: Store, edits: dict[tuple[int, str], tuple[WhatIfRow, int | None
             if f != "balance":
                 continue
             e = store.entity(eid)
-            if value == (e.balance or 0) and e.balance_as_of == row.effective:
-                continue
+            if value == row.value or (value == (e.balance or 0) and e.balance_as_of == row.effective):
+                continue  # unchanged from what was shown
             target = e.target_month
             if target and target < row.effective:
                 conn.execute(

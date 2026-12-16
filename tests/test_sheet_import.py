@@ -94,12 +94,13 @@ class SheetImportTests(unittest.TestCase):
         self.assertEqual(self.store.amount_in_effect(e["Netflix"].id, "2026-03"), 1700)
         self.assertEqual(counts["created"], len(self.store.entities()))
         feb = build_month(self.store, "2026-02")["totals"]
-        self.assertEqual(feb["expenses"], 100000 + 9500 + 5000 + 3000)
-        self.assertEqual(feb["paid"], 100000 + 5000 + 3000)
+        # Mortgage keeps its $1,000 (balance not entered yet); Visa CC owes only its $15 Netflix.
+        self.assertEqual(feb["expenses"], 100000 + 9500 + 1500 + 3000)
+        self.assertEqual(feb["paid"], 100000 + 1500 + 3000)
         self.assertEqual(feb["income"], 400000)
         mar = build_month(self.store, "2026-03")
         self.assertEqual(mar["totals"]["income"], 600000)
-        self.assertEqual(mar["totals"]["paid"], 5000)
+        self.assertEqual(mar["totals"]["paid"], 1700)  # Visa CC: its $17 Netflix charge
         note = self.store.conn.execute(
             "SELECT note FROM month_entries WHERE entity_id=? AND month='2026-01'", (e["Mortgage"].id,)
         ).fetchone()[0]

@@ -116,7 +116,11 @@ def _daily_warning(kind,e,rows):
         worst=max(x[1] for x in rows); text=f'{e.name} over its limit'; detail=f'highest {format_money(worst)}'
     return Warning(kind,a.isoformat(),b.isoformat(),_date_label(a,b),text,e.id,detail)
 
-def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=False):
+def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=False, anchors=None, final=None, paid=None):
+    """``anchors`` (account id -> month): reset that account to its entered balance on day 1 of
+    that month (flows before it don't count). ``final`` is filled with every balance at the end;
+    ``paid`` with what each loan/card payment really was, {(id, month): cents} (capped at what's owed)."""
+    anchors=anchors or {}
     months=[_month_at(start,i) for i in range(count)]
     checking={e.id:e.balance or 0 for e in entities if e.kind=='checking'}
     debts={e.id:e.balance or 0 for e in entities if e.kind in ('loan','card')}
@@ -143,6 +147,10 @@ def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=
             dt=date(y,mo,day)
             if day==1:
                 for e in entities:
+                    if anchors.get(e.id)==m:
+                        if e.kind=='checking': checking[e.id]=e.balance or 0
+                        else: debts[e.id]=prev_due[e.id]=e.balance or 0
+                for e in entities:
                     if e.kind=='card' and m>=e.start_month:
                         debts[e.id]=debts.get(e.id,0)+charges[e.id,m]; led.charged+=charges[e.id,m]
             for e in entities:
@@ -154,7 +162,7 @@ def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=
             for e in entities:
                 if e.kind not in ('loan','card') or m<e.start_month or clamp_day(y,mo,e.due_day or 1)!=day: continue
                 bal=debts[e.id]
-                first=(m==start or m==e.start_month)
+                first=(m==start or m==e.start_month or anchors.get(e.id)==m)
                 if e.kind=='loan': interest=interest_cents(max(bal,0),e.apr or '0')
                 elif first:
                     p=payments[e.id,m]
@@ -165,6 +173,7 @@ def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=
                 if e.end_month is None or m<=e.end_month:
                     if e.pay_from in checking: checking[e.pay_from]-=pay
                     bal-=pay; led.debt_paid+=pay
+                    if paid is not None: paid[e.id,m]=pay
                 debts[e.id]=bal; prev_due[e.id]=bal
                 payoffdata[e.id].append((m,bal, payments[e.id,m],interest,charges.get((e.id,m),0)))
             for e in entities:
@@ -187,7 +196,50 @@ def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=
         led.checking_end=sum(v for k,v in checking.items() if m>=byid[k].start_month)
         led.checking_low=low if low is not None else led.checking_end
         led.debt_end=sum(v for k,v in debts.items() if _in_range(byid[k],m))
+    if final is not None: final.update(checking); final.update(debts)
     return points,daily,monthly,payoffdata,amounts,charges,payments,ledger
+
+def _anchor(e: Entity) -> str:
+    return max(e.balance_as_of or e.start_month, e.start_month)
+
+def rolled_balances(store, month: str, *, skip=()) -> dict[int, int]:
+    """Account balances on day 1 of ``month``, carried forward from each balance's as-of month.
+
+    Each account starts from its entered balance on day 1 of its as-of month (or its start
+    month, if later) and every income, bill, card charge, payment and interest after that is
+    applied up to the end of the month before ``month``. Only accounts whose as-of month is
+    before ``month`` are returned; the rest keep their entered balance. Ids in ``skip`` too.
+    """
+    month=parse_month(month, bounded=False)
+    entities=[attach_kinds(store,e) for e in store.entities()]
+    anchors={e.id:_anchor(e) for e in entities if e.kind in ('checking','loan','card') and e.id not in skip and _anchor(e)<month}
+    if not anchors: return {}
+    first=min(anchors.values()); y0,m0=map(int,first.split('-')); y1,m1=map(int,month.split('-'))
+    final: dict[int,int]={}
+    _simulate(store,entities,first,(y1-y0)*12+m1-m0,anchors=anchors,final=final)
+    return {k:final[k] for k in anchors}
+
+def payments_made(store, month: str) -> dict[int, int]:
+    """What each loan and card payment in ``month`` really comes to: the set payment, capped at
+    what the account owes on its due day (as Projections pays it). Only accounts whose balance
+    is entered as of ``month`` or earlier, and only payments that differ from the set amount.
+    A loan entered at $0 keeps its payment: that's a balance not entered yet (sheet import)."""
+    month=parse_month(month, bounded=False)
+    entities=[attach_kinds(store,e) for e in store.entities()]
+    anchors={e.id:_anchor(e) for e in entities if e.kind in ('checking','loan','card') and _anchor(e)<=month}
+    debts=[e for e in entities if e.kind in ('loan','card') and e.id in anchors and _in_range(e,month)
+           and (e.kind=='card' or (e.balance or 0)>0)]
+    if not debts: return {}
+    first=min(anchors.values()); y0,m0=map(int,first.split('-')); y1,m1=map(int,month.split('-'))
+    paid: dict[tuple[int,str],int]={}
+    out=_simulate(store,entities,first,(y1-y0)*12+m1-m0+1,anchors=anchors,paid=paid)
+    payments=out[6]
+    return {e.id:paid.get((e.id,month),0) for e in debts if paid.get((e.id,month),0)!=payments.get((e.id,month),0)}
+
+def balance_at(store, ent: Entity, month: str) -> int | None:
+    """``ent``'s balance on day 1 of ``month`` (carried forward from its as-of month)."""
+    if ent.balance is None: return None
+    return rolled_balances(store, month).get(ent.id, ent.balance)
 
 def _group_monthly(records, kind):
     out=[]
@@ -251,6 +303,11 @@ def simulate(store: Store | ScratchStore, start_month: str, horizon: int, *, pay
     start=parse_month(start_month)
     if horizon<1: raise ValueError('horizon must be positive')
     entities=[attach_kinds(store,e) for e in store.entities()]
+    # Start from balances carried forward to the projection start; a What-if balance edit is
+    # the start balance as typed.
+    rolled=rolled_balances(store,start,skip=getattr(store,'balances',{}))
+    for e in entities:
+        if e.id in rolled: e.balance=rolled[e.id]
     points,daily,monthly,pdata,_amounts,charges,payments,ledger=_simulate(store,entities,start,horizon,chart_count=horizon,collect_warnings=True)
     sim=Simulation(start,horizon,points,[],[],{e.id:e.name for e in entities if e.kind=='checking' and any(_in_range(e,_month_at(start,i)) for i in range(horizon))})
     sim.months=list(ledger.values())

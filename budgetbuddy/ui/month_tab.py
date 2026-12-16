@@ -5,7 +5,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from budgetbuddy import inline
+from budgetbuddy import inline, paychecks
 from budgetbuddy.errors import ValidationError
 from budgetbuddy.money import format_money
 from budgetbuddy.months import (
@@ -16,10 +16,12 @@ from budgetbuddy.months import (
 from budgetbuddy.monthview import (
     SECTION_TITLES,
     SECTIONS,
+    attach_kinds,
     build_month,
     month_entry,
     nearest_month_with_items,
 )
+from budgetbuddy.paychecks import can_calculate
 from budgetbuddy.ui.audit_panel import AuditPanel
 from budgetbuddy.ui.cell_edit import CellEditor, CellTip
 from budgetbuddy.ui.dialogs import table_with_scroll
@@ -28,6 +30,7 @@ from budgetbuddy.ui.entity_dialog import (
     deactivate_dialog,
     entity_dialog,
     notes_dialog,
+    paycheck_dialog,
     pick_type,
 )
 
@@ -97,6 +100,8 @@ class MonthPane:
         self.btn_del.pack(side="left")
         self.btn_deact = ttk.Button(btns, text="Deactivate…", command=self.deactivate)
         self.btn_deact.pack(side="left", padx=4)
+        self.btn_pay = ttk.Button(btns, text="Bi-weekly…", command=self.paychecks)
+        self.btn_pay.pack(side="left")
         self.btn_audit = ttk.Button(btns, text="Run Audit", command=self.run_audit)
         self.btn_audit.pack(side="left", padx=8)
         self.btn_expand = ttk.Button(btns, text="Expand all", command=self.expand_all)
@@ -111,6 +116,7 @@ class MonthPane:
         tips.attach(self.btn_edit, "Edit selected entity (Enter)")
         tips.attach(self.btn_del, "Delete selected entity (Delete)")
         tips.attach(self.btn_deact, "Deactivate from a month onward")
+        tips.attach(self.btn_pay, "Monthly income only: work out each month's amount from bi-weekly paychecks")
         tips.attach(self.btn_audit, "Compare this month to the GnuCash book")
         tips.attach(self.btn_expand, "Expand all sections")
         tips.attach(self.btn_collapse, "Collapse all sections")
@@ -180,11 +186,13 @@ class MonthPane:
         data = build_month(self.host.store, self.host.selected_month)
         totals = data["totals"]
         self.totals_var.set(
+            f"Checking {format_money(totals['checking'])}   "
             f"Income {format_money(totals['income'])}   "
             f"Expenses {format_money(totals['expenses'])}   "
             f"Paid {format_money(totals['paid'])}   "
             f"Due {format_money(totals['due'])}   "
-            f"Left over {format_money(totals['left_over'])}"
+            f"Left over {format_money(totals['left_over'])}   "
+            f"End checking {format_money(totals['end_checking'])}"
         )
         pal = self.host.appearance.palette()
         tree.tag_configure("due", background=pal["due"])
@@ -208,8 +216,8 @@ class MonthPane:
                 amt = "" if row.amount_cents is None else format_money(row.amount_cents)
                 if row.entity.kind == "card" and row.amount_cents is not None:
                     stored = self.host.store.amount_in_effect(row.entity.id, self.host.selected_month)
-                    if stored is not None:
-                        amt = f"{format_money(stored)} (edited)"
+                    if stored is not None:  # amount_cents: capped at what the card owes
+                        amt = f"{format_money(row.amount_cents)} (edited)"
                 child = tree.insert(
                     iid,
                     "end",
@@ -310,6 +318,9 @@ class MonthPane:
         state = ["!disabled"] if on else ["disabled"]
         for btn in (self.btn_edit, self.btn_del, self.btn_deact):
             btn.state(state)
+        eid = self._selected_entity_id()
+        pay_ok = eid is not None and can_calculate(attach_kinds(self.host.store, self.host.store.entity(eid)))
+        self.btn_pay.state(["!disabled"] if pay_ok else ["disabled"])
 
     def _undoable(self):
         """Context manager: one undo step if the block changes data (§5.2)."""
@@ -378,6 +389,27 @@ class MonthPane:
                 self.host.selected_month,
                 self.host.appearance,
                 self.refresh,
+            )
+
+    def paychecks(self) -> None:
+        eid = self._selected_entity_id()
+        if eid is None:
+            return
+        ent = attach_kinds(self.host.store, self.host.store.entity(eid))
+        if not can_calculate(ent):
+            return
+        def done() -> None:
+            self.refresh()
+            # Keep a row of the series selected so it can be run again.
+            month = self.host.selected_month
+            base = paychecks.base_name(self.host.store, ent)
+            seg = next((e for e in paychecks.segments(self.host.store, base) if e.is_in_range(month)), None)
+            if seg is not None:
+                self._select_entity(seg.id)
+
+        with self._undoable():
+            paycheck_dialog(
+                self.host.root, self.host.store, ent, self.host.selected_month, self.host.appearance, done
             )
 
     def notes(self, _event=None):

@@ -6,10 +6,75 @@ from pathlib import Path
 
 from budgetbuddy.db import create_new_db
 from budgetbuddy.model import Store
-from budgetbuddy.projection import simulate
+from budgetbuddy.projection import ScratchStore, balance_at, rolled_balances, simulate
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_balance_rolls_forward_from_as_of(self):
+        c=self.checking(balance=50000)
+        self.store.add_entity({'type_id':self._type('Monthly Income').id,'name':'Pay','start_month':'2026-01','amount':300000,'deposit_day':15,'deposit_to':c.id})
+        self.store.add_entity({'type_id':self._type('Monthly Expense').id,'name':'Rent','start_month':'2026-01','amount':200000,'due_day':1,'pay_from':c.id})
+        loan=self.store.add_entity({'type_id':self._type('Loan').id,'name':'Car','start_month':'2026-01','balance':120000,'balance_as_of':'2026-01','apr':'0','due_day':10,'pay_from':c.id,'amount':50000})
+        self.assertEqual(rolled_balances(self.store,'2026-01'),{})  # as-of month: entered balance
+        rolled=rolled_balances(self.store,'2026-04')  # Jan, Feb: +3000 -2000 -500; Mar: last $200 of the loan
+        self.assertEqual(rolled[c.id],50000+2*(300000-200000-50000)+(300000-200000-20000))
+        self.assertEqual(rolled[loan.id],0)  # paid off in March
+        sim=simulate(self.store,'2026-04',1)
+        self.assertEqual(sim.start_checking,rolled[c.id])
+        self.assertEqual(sim.points[0].checking[c.id],rolled[c.id]-200000)  # Apr 1 rent
+        # Re-entering a real balance later re-anchors from that month.
+        self.store.update_entity(c.id,{'balance':1000,'balance_as_of':'2026-03'},selected_month='2026-03')
+        self.assertEqual(rolled_balances(self.store,'2026-04')[c.id],1000+300000-200000-20000)  # last $200 of the loan
+        self.assertEqual(balance_at(self.store,self.store.entity(c.id),'2026-02'),1000)  # before as-of: entered
+        self.assertEqual(balance_at(self.store,self.store.entity(c.id),'2026-03'),1000)
+    def test_balance_rolls_from_each_accounts_own_as_of(self):
+        a=self.checking('A',balance=100); b=self.checking('B',balance=7)
+        self.store.update_entity(b.id,{'balance':700,'balance_as_of':'2026-03'},selected_month='2026-03')
+        self.store.add_entity({'type_id':self._type('Monthly Income').id,'name':'PayB','start_month':'2026-01','amount':10,'deposit_day':1,'deposit_to':b.id})
+        rolled=rolled_balances(self.store,'2026-05')
+        self.assertEqual(rolled[a.id],100)
+        self.assertEqual(rolled[b.id],700+2*10)  # Mar and Apr only
+    def test_whatif_balance_edit_is_the_start_balance(self):
+        c=self.checking(balance=100)
+        self.store.add_entity({'type_id':self._type('Monthly Income').id,'name':'Pay','start_month':'2026-01','amount':10,'deposit_day':1,'deposit_to':c.id})
+        self.assertEqual(simulate(ScratchStore(self.store,balances={c.id:5}),'2026-03',1,payoff=False).start_checking,5)
+        self.assertEqual(simulate(ScratchStore(self.store),'2026-03',1,payoff=False).start_checking,120)
+    def test_month_tab_and_f2_use_the_carried_balance(self):
+        from budgetbuddy import inline
+        from budgetbuddy.monthview import build_month
+        c=self.checking(balance=50000)
+        self.store.add_entity({'type_id':self._type('Monthly Income').id,'name':'Pay','start_month':'2026-01','amount':300000,'deposit_day':15,'deposit_to':c.id})
+        self.store.add_entity({'type_id':self._type('Monthly Expense').id,'name':'Rent','start_month':'2026-01','amount':200000,'due_day':1,'pay_from':c.id})
+        def row(m):
+            r=build_month(self.store,m)['rows']['checking'][0]; return r.amount_cents,r.detail
+        self.assertEqual(row('2026-01'),(50000,'as of 2026-01'))
+        self.assertEqual(row('2026-03'),(250000,'carried from 2026-01'))  # +$1000 a month
+        ent=self.store.entity(c.id)
+        self.assertEqual(inline.start_editor(self.store,ent,'amount','2026-03').text,'$2,500.00')
+        self.assertFalse(inline._save_amount(self.store,ent,'2500','2026-03'))  # unchanged: no re-anchor
+        self.assertEqual(self.store.entity(c.id).balance_as_of,'2026-01')
+        self.assertTrue(inline._save_amount(self.store,ent,'900','2026-03'))  # the real balance
+        self.assertEqual(row('2026-03'),(90000,'as of 2026-03'))
+        self.assertEqual(row('2026-05'),(290000,'carried from 2026-03'))
+        totals=build_month(self.store,'2026-05')['totals']
+        self.assertEqual((totals['checking'],totals['spent_from_checking']),(290000,200000))  # Rent subtotal
+    def test_payment_capped_at_what_is_owed_and_end_checking_matches_next_month(self):
+        from budgetbuddy.monthview import build_month
+        c=self.checking(balance=100000)
+        self.store.add_entity({'type_id':self._type('Monthly Income').id,'name':'Pay','start_month':'2026-01','amount':300000,'deposit_day':15,'deposit_to':c.id})
+        card=self.store.add_entity({'type_id':self._type('Credit Card').id,'name':'QS','start_month':'2026-01','balance':0,'balance_as_of':'2026-01','apr':'20','due_day':20,'pay_from':c.id,'amount':35000})
+        self.store.add_entity({'type_id':self._type('Monthly Expense').id,'name':'Gas','start_month':'2026-01','amount':34255,'due_day':3,'pay_from':card.id})
+        loan=self.store.add_entity({'type_id':self._type('Loan').id,'name':'Car','start_month':'2026-01','balance':60000,'balance_as_of':'2026-01','apr':'0','due_day':10,'pay_from':c.id,'amount':50000})
+        def card_row(m):
+            r=next(r for r in build_month(self.store,m)['rows']['credit_cards'] if r.entity.id==card.id); return r.amount_cents,r.detail
+        self.assertEqual(card_row('2026-01'),(34255,'auto $342.55 · owes $342.55 of $350.00'))
+        loan_row=lambda m: next(r for r in build_month(self.store,m)['rows']['loans'] if r.entity.id==loan.id)
+        self.assertEqual(loan_row('2026-01').amount_cents,50000)
+        self.assertEqual((loan_row('2026-02').amount_cents,loan_row('2026-02').detail),(10000,'$100.00 · last payment $100.00'))
+        for m,nxt in (('2026-01','2026-02'),('2026-02','2026-03'),('2026-03','2026-04')):
+            t=build_month(self.store,m)['totals']
+            self.assertEqual(t['end_checking'],t['checking']+t['income']-t['expenses'])
+            self.assertEqual(t['end_checking'],build_month(self.store,nxt)['totals']['checking'],m)
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         os.environ['XDG_DATA_HOME']=str(Path(self.tmp.name)/'data')

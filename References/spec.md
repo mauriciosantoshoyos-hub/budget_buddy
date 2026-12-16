@@ -48,7 +48,7 @@ These words mean exactly this everywhere: spec, code (class, column and function
 | **Reset to auto** | Write an auto (`NULL`) payment row for a card at the selected month (§4.1). |
 | **Balance** | What an account holds (checking) or owes (debt). Positive \= owed for debts; a negative debt balance is a credit (e.g. a refund on a card). |
 | **Carried balance** | A card's balance at the end of its previous due day (after its payment, if any), before this month's card charges. Interest is charged on it. |
-| **Balance as of** | The month whose day 1 (before any day-1 transactions) the balance belongs to. Used by the audit and Payment to finish by; projections ignore it. |
+| **Balance as of** | The month whose day 1 (before any day-1 transactions) the balance belongs to. Used by the audit, Payment to finish by and the carry-forward (§7a): later months start from this balance. |
 | **Status** | A bill's per-month state: **Paid** or **Due**. Set by hand only. |
 | **Expenses** (total) | Sum of bills for the month \= checking outflows. Excludes card charges and \$0 bills. |
 | **Income / Paid / Due** (totals) | Income: sum of amounts in effect of shown income. Paid / Due: sum of amounts in effect of bills with that status, excluding \$0 bills. |
@@ -137,7 +137,7 @@ Behavior comes from a fixed set of **kinds**. Each kind has a fixed set of field
 | `expense` | `amount`, `due_day`, `due_month` (yearly), `pay_from`, `category` | Debits its `pay_from`. |
 | `income` | `amount`, `deposit_day`, `deposit_month` (yearly), `deposit_to` | Credits its `deposit_to`. |
 
-`balance_as_of` is a month: the entered `balance` is the account's balance on day 1 of that month. Projections ignore it (§7); the audit uses it (§6.4).
+`balance_as_of` is a month: the entered `balance` is the account's balance on day 1 of that month. The balance carries forward from there (§7a); the audit uses it (§6.4).
 
 Frequency (monthly or yearly) belongs to the **type**, not the entity: a "Monthly Expense" is monthly, a "Yearly Expense" is yearly.
 
@@ -175,7 +175,7 @@ All entities share: id, name, type, notes, start\_month, end\_month (optional), 
 
 ## **4.0a Dates**
 
-Every entity except checking has exactly **one** date (one day per month, or one month \+ day per year); checking has none. Something that happens twice a month is two entities, e.g. "Paycheck (11th)" and "Paycheck (25th)".
+Every entity except checking has exactly **one** date (one day per month, or one month \+ day per year); checking has none. Something that happens twice a month is two entities, e.g. "Paycheck (11th)" and "Paycheck (25th)". Bi-weekly paychecks (§5.2b) are built the same way: one entity per paycheck slot of the month.
 
 A day of 29–31 is clamped to the last day of shorter months: `min(day, last_day_of_month)`. The clamped day is used everywhere: Month tab order, projections and audit due dates.
 
@@ -244,7 +244,7 @@ Checked when saving (inline or dialog); a bad value is refused with a short mess
 * **Manual override:** editing the payment for a month sets it for that month **and all later months** until edited again.  
 * Stored in `amount_history` (§4.0c) like every other amount, with one addition: `amount = NULL` means auto. A new card's first row is the payment entered in the Edit dialog, or NULL (auto) when left blank; the wizard always uses NULL.  
 * **Reset to auto** — a button in the card's Edit dialog, or clearing the card's Amount / Balance cell inline — writes a row `(card, selected month, NULL)` (replacing any row for that month). In the Edit dialog, `Reset to auto` clears the payment field; the `NULL` row is written on Save, in the same undo step as the rest of the save. The button is disabled when the card is already on Auto at the selected month. Clearing a card's payment in What-if means auto too, at the month the What-if edit takes effect (§7). Clearing the Amount of any non-card entity is rejected (amounts are required). Earlier overrides stay in their months; later ones stay too, so a later override still wins from its own month on.  
-* The Month tab's auto amount is the month's card charges; it doesn't subtract a credit balance (balances aren't per month). Projections do, through the payment cap (§7).  
+* The Month tab's auto amount is the month's card charges; it doesn't subtract a credit balance. A card or loan payment greater than what the account owes on its due day (carried-forward balance incl. interest and charges, §7a) counts on the Month tab as what it owes, as Projections pays it (payment cap, §7): Detail adds " · owes \$X of \$Y" (card) or " · last payment \$X" (loan). A loan still at a \$0 entered balance keeps its payment (balance not entered yet, e.g. after a spreadsheet import).  
 * On the Month tab an overridden card payment shows as "\$X (edited)" in Amount / Balance; Detail always shows the auto amount as "auto \$Y".  
 * For a card on Auto, the Edit dialog payment field, the inline editor and the What-if row start blank, with the auto amount shown as a hint. Saving them still blank writes nothing (§4.0c). For a card with an override, they start with the override, and clearing it means auto (see Reset to auto above).  
 * Projection warning when, in a month within the horizon, a card's auto amount is greater than its override (e.g. a yearly expense lands on it). Not checked after the card's `end_month`.
@@ -275,7 +275,7 @@ One window with three tabs (ttk.Notebook):
 **Month**
 
 * Month dropdown at the top; it opens on the last month you viewed (remembered in prefs), not on today's month. On first run (no saved month) a small dialog asks which month to start on and saves it: an empty `YYYY-MM` field (no clock), validated; `Cancel` exits the app. `‹` / `›` buttons beside the dropdown step one month back/forward; the dropdown lists 12 months either side of the selected month (no clock), within the §4.0d year bounds.  
-* Totals: **Income**, **Expenses**, **Paid**, **Due**, **Left over** (= Income − Expenses). Expenses \= checking outflows only (§4.0b).  
+* Totals: **Checking** (carried-forward checking balance on day 1, §7a), **Income**, **Expenses**, **Paid**, **Due**, **Left over** (= Income − Expenses), **End checking** (= Checking \+ Left over; equals the next month's Checking when every payment is within what's owed). Expenses \= checking outflows only (§4.0b).  
 * **One `ttk.Treeview`** holds the whole month. Fixed sections are top-level rows; entities are their children:  
   1. Checking  
   2. Spent from Checking  
@@ -291,7 +291,7 @@ One window with three tabs (ttk.Notebook):
 
 * **Shared columns:** Name · Amount / Balance · Pay from / to · Day · Status · Detail · Notes.  
   Name shows a `⚠` mark (with a tooltip naming the overlap) when two entities with the same name are both shown in the selected month (§4.0c).  
-  Detail holds what differs per kind: category (expenses and card charges), card charges total (cards, as "auto \$X"), balance (loans), blank (income). Checking rows show the balance in Amount / Balance and "as of " in Detail. A card's balance appears only in its Edit dialog and the What-if dialog.  
+  Detail holds what differs per kind: category (expenses and card charges), card charges total (cards, as "auto \$X"), balance (loans), blank (income). Checking rows show the carried-forward balance (§7a) in Amount / Balance and "as of \<YYYY-MM\>" (the as-of month) or "carried from \<YYYY-MM\>" (later months) in Detail; loans show their carried-forward balance in Detail. A card's balance appears only in its Edit dialog and the What-if dialog.  
 * Only **shown** entities are listed (§1.2): yearly items only in their own month (`due_month` / `deposit_month`).  
 * Rows within a section are ordered by day (clamped, §4.0a), then name (case-insensitive, `str.casefold`), then entity id. Checking rows are ordered by name (case-insensitive, `str.casefold`), then entity id.  
 * Each section row shows its total in the Amount / Balance column: Checking \= sum of balances; Spent from Checking, Charged to Cards, Income \= sum of amounts in effect; Credit Cards, Loans \= sum of payments in effect (a card on Auto counts its card charges). Clicking a section row's arrow toggles it; `Expand all` / `Collapse all` loop over the section rows. Open/closed state is remembered (§8); sections default to open. The Treeview's own scrollbar handles overflow.  
@@ -339,7 +339,7 @@ All actions work without a mouse. Shortcuts are shown in button tooltips and in 
 * **Edit dialog:** the `Edit` button or `Enter` on a row opens the full Edit dialog for that entity.  
 * **Deactivate dialog (`Deactivate…`):** modal dialog (per §5.1a) with an `end_month` field pre-filled with the selected month, validated per §4.0d. If deactivating a `checking` or `card` with dependents running past `end_month`, it shows the §4.0 warning listing them. `Save` (or `Ctrl+Enter`) sets `end_month` as one undo step; `Cancel`/`Escape` discards.  
 * On a **card** row, editing Amount / Balance sets a payment override from the selected month on (§4.1); clearing it resets to auto. The card's balance, APR and limit are edited in the full Edit dialog (the balance also in What-if, §7).  
-* On a **checking** row, Amount / Balance shows the balance: editing it inline sets `balance` and `balance_as_of` \= the selected month (one undo step), the same rule as Sync balance and the wizard.  
+* On a **checking** row, Amount / Balance shows the carried-forward balance: editing it inline sets `balance` and `balance_as_of` \= the selected month (one undo step), the same rule as Sync balance and the wizard. Saving it unchanged writes nothing (the as-of month stays).  
 * On a **loan** row, Amount / Balance shows the payment in effect; editing it writes a payment row for the selected month (§4.0c).  
 * A loan's balance shown in Detail isn't editable inline; use the Edit dialog. In any Edit dialog, changing the balance pre-fills "Balance as of" with the selected month; the user can change it before saving.  
 * The Edit dialog shows all fields of the entity. Its **Book account picker** (`gnucash_account`) lists, by full path name, only eligible book accounts (§6.1, §6.2): in the book's currency, not placeholder or hidden, of the GnuCash type for the kind (checking: BANK; loan and card: CREDIT or LIABILITY; expense: EXPENSE; income: INCOME), and, for accounts, not already linked to another account; plus "None". The current link is always listed: by full path, marked "(not eligible)" if it fails a rule above; by its GUID, marked "(not in book)", if the book lacks it; by its GUID alone if no book is readable. With no book readable, it offers only the current link and "None".  
@@ -361,6 +361,13 @@ All actions work without a mouse. Shortcuts are shown in button tooltips and in 
 * `Save` (or `Ctrl+Enter`) saves both; `Cancel`/`Escape` discards.  
 * Hovering the cell, or selecting the row, shows a tooltip with the first line of each note.  
 * Notes are plain text. Undo (§5.2) covers note edits.
+
+## **5.2b Bi-weekly paychecks**
+
+* **Bi-weekly…** button on the Month tab, enabled when a monthly income is selected. The dialog asks for the first paycheck date (`YYYY-MM-DD`), the amount per paycheck, days between paychecks (default 15; 14 \= every other week) and a final month (`YYYY-MM`). Defaults: the selected month on the income's deposit day, its amount in effect, 15, and the selected month \+ 11 (or later, to cover rows already built). A live preview lists the paycheck count, the rows used and the months with three paychecks; invalid input shows the reason and Calculate does nothing.
+* Paychecks fall every N days from the first date, whatever the month length, so their days move and some months get three. Each paycheck slot of the month is an open-ended monthly income: `<name>`, `<name> 2`, `<name> 3` (`<name> 2` selected → series `<name>` when that income exists).
+* Starting in the first paycheck's month and going month by month to the final month, a slot whose day changes continues as a new entity with the same name from that month (the old one ends the month before); a slot with no paycheck that month ends and starts again when one lands in it. After the final month the rows carry on with its days.
+* Re-running rebuilds the series from the first paycheck's month on: earlier months keep their entities and amounts; month notes and Paid status from that month on move to the new rows; a slot the new plan no longer needs ends the month before. Fields (type, deposit to, category, GnuCash account, notes) come from the existing row. One undo step; all or nothing (an ended deposit account etc. refuses the whole run).
 
 ## **5.3 Status**
 
@@ -477,7 +484,7 @@ Ignored findings can be shown again with a "Show ignored" toggle; `Unignore` rem
 * **Horizon** selectable: 3 / 6 / 12 / 24 months (default 12, remembered in prefs, §8). A horizon of N covers the projection start and the N−1 following months, through their last day.  
 * **Projection start** picker on the Projections tab. It resets to the selected month whenever the selected month changes (and starts there), and offers the same 12-months-either-side list as the month dropdown (§5.1).  
 * The §4.0d year bounds limit entered months only. The simulation and the payoff run may run past 2999-12 and show such months; the projection start picker stays within the bounds.  
-* Day-by-day simulation from day 1 of the projection start. Every account's entered `balance` (checking, loan, card) is treated as its balance on day 1 of the projection start; nothing is rolled forward and `balance_as_of` is not used here. Every item in the projection start month is simulated on its day; Paid/Due status is ignored.  
+* Day-by-day simulation from day 1 of the projection start. Every account (checking, loan, card) starts from its carried-forward balance on day 1 of the projection start (§7a); an account whose `balance_as_of` is the projection start or later starts from its entered balance. Every item in the projection start month is simulated on its day; Paid/Due status is ignored.  
 * A pure function of (entities, balances, projection start, horizon): no clock.  
 * **Accounts that start or end inside the horizon:** an account starting after the projection start joins the simulation on day 1 of its own `start_month`, with its entered balance. After an account's `end_month` it's hidden from the charts (including the total-debt line), but its balance keeps being simulated: anything still paying from or depositing to it changes that balance, and the ended-account and below-\$0 warnings still fire for it. After a debt's `end_month` it makes no payments, but its interest and the card charges still pointing to it continue.  
 * Each day, in this order:  
@@ -514,6 +521,12 @@ Daily warnings (below \$0, over limit) on consecutive days are grouped into one 
   * An edited amount takes effect at **`max(projection start, entity's start_month)`**, in both the scratch copy (preview) and `Apply`, so the preview and the saved result always match.  
   * It follows normal `amount_history` rules (§4.0c): it applies from that month until any later existing row. If such a later row exists inside the horizon, the row shows a note: "a later change from \<YYYY-MM\> still applies".  
   * `Apply` saves those amount rows and changed balances with `balance_as_of` \= `max(projection start, account's start_month)`; `Cancel` discards. Nothing is saved until Apply.
+
+## **7a Balance carry-forward**
+
+* An account's `balance` is its balance on day 1 of `balance_as_of` (or its `start_month`, if later). For any later month, its balance on day 1 is carried forward: the §7 simulation runs from that as-of month, applying every income, bill, card charge, payment and interest, up to the end of the month before. Each account anchors at its own as-of month (flows before it don't count). In the as-of month and earlier, the entered balance is used as is.
+* Used by: the Month tab's checking rows, loan balances in Detail and the **Checking** / **End checking** totals (§5.1); the payment cap shown on the Month tab (§4.1); the projection start balances (§7); and What-if balance rows (a What-if balance edit is used as typed).
+* Entering a real balance in a later month (inline, Edit dialog, Sync balance, What-if Apply) moves `balance_as_of` there and carries forward from it. Paid/Due status is ignored, as in §7.
 
 # **8\. Storage**
 
@@ -660,7 +673,7 @@ Each rule below gets at least one `unittest` case; GUI cases run under `xvfb-run
 * Payment cap \= `max(0, min(payment, balance incl. interest))`; debt never goes below \$0 from a payment; a debt at a negative balance gets a \$0 payment (never a negative one).  
 * Horizon N includes the projection start; default horizon 12, remembered across launches; projection start defaults to the selected month, resets to it when the selected month changes, and lists 12 months either side of it; a card opened in March joins a January projection in March; an ended account is hidden from charts but still simulated and still warns; an ended debt makes no payments but keeps accruing interest and card charges; an expense or income ended in March isn't simulated from April on.  
 * Year bounds: a 24-month projection from 2999-06 runs past 2999-12 and shows those months; the projection start picker stays within bounds.  
-* Projections ignore `balance_as_of`: changing it alone changes nothing.  
+* Carry-forward (§7a): a projection starting after `balance_as_of` starts from the carried-forward balance; moving `balance_as_of` changes it; a What-if balance edit is used as typed; re-entering a balance later re-anchors from that month.  
 * Total debt chart sums signed balances (a card credit reduces it); warnings stop at the horizon.  
 * Warnings: per-account below \$0 with two checking accounts; daily grouping (ten days in a row → one line with range and lowest; consecutive over-limit days → one line with the highest balance); monthly grouping of ended-account and override-below-auto; an expense and its checking both ended in March raise no ended-account warning from April, nor does a loan ended in March whose checking ended in March; over-limit only when a limit is set, checked at the end of the day (balance \> limit) and still after the card's `end_month`; override below auto not checked after the card's `end_month`; warnings listed by date.  
 * Payoff: uses amounts in effect each month and recurring yearly items past the horizon; date beyond the chart horizon; "Paid off" for a loan at ≤ \$0; "Paid in full"; a card at \$0 with `end_month` set that would go positive only after `end_month` shows "Paid in full"; loan "Never (payment ≤ interest)" when payment ≤ interest; card "Never (payment ≤ interest)" when payment ≤ charges \+ interest; "\> 30 years" at 360 months; a payoff in the 360th month (the projection start \+ 359\) shows that month, one month later shows "\> 30 years"; "Ended \<YYYY-MM\>" for a debt deactivated before reaching ≤ \$0; a debt whose `end_month` falls after the payoff run is treated as having none (a payment ≤ interest gives "Never (payment ≤ interest)", not "Ended …"); the payoff list shows each loan and card in range in at least one month of the horizon: a debt ended before the projection start and a debt starting after the horizon's last month aren't listed (never "Never (payment ≤ interest)" for a debt with no due day).  
