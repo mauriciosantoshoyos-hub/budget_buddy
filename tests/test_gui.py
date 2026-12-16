@@ -203,6 +203,63 @@ class GuiTests(unittest.TestCase):
         self.win._save_audit_setting("tolerance_abs")
         self.assertEqual(self.win.store.settings()["tolerance_abs"], 250)
 
+    def _sheet(self, name):
+        from pathlib import Path
+
+        from tests.test_sheet_import import _month, _ods
+
+        path = Path(self.tmp.name) / name
+        _ods(path, {"December": _month(80)})
+        return path
+
+    def _import_sheet(self, path):
+        from unittest import mock
+
+        info = []
+        with mock.patch("tkinter.filedialog.askopenfilename", return_value=str(path)), \
+             mock.patch("tkinter.messagebox.askokcancel", return_value=True), \
+             mock.patch("tkinter.messagebox.showerror", side_effect=lambda *a, **k: self.fail(a)), \
+             mock.patch("tkinter.messagebox.showinfo", side_effect=lambda *a, **k: info.append(a[1])):
+            self.win._import_sheet()
+        self.root.update_idletasks()
+        return info
+
+    def _rows(self):
+        tree = self.win.month_pane.tree
+        return sum(len(tree.get_children(s)) for s in tree.get_children())
+
+    def test_sheet_import_outside_viewed_month_moves_view(self):
+        info = self._import_sheet(self._sheet("2027_budget.ods"))  # viewing 2026-01, items start 2027-12
+        self.assertEqual(self.win.selected_month, "2027-12")
+        self.assertEqual(self.win.month_pane.month_var.get(), "2027-12")
+        self.assertEqual(self.win.prefs["last_viewed_month"], "2027-12")
+        self.assertGreater(self._rows(), 0)
+        self.assertIn("2027-12", info[0])
+
+    def test_sheet_import_inside_viewed_month_keeps_view(self):
+        self.win.month_pane._set_month("2027-12")
+        self._import_sheet(self._sheet("2027_budget.ods"))
+        self.assertEqual(self.win.selected_month, "2027-12")
+
+    def test_sheet_import_before_viewed_month_keeps_view(self):
+        self.win.month_pane._set_month("2028-03")  # after the sheet: its items carry on, so stay
+        self._import_sheet(self._sheet("2027_budget.ods"))
+        self.assertEqual(self.win.selected_month, "2028-03")
+        self.assertGreater(self._rows(), 0)
+
+    def test_empty_month_says_where_items_are(self):
+        self._import_sheet(self._sheet("2027_budget.ods"))
+        pane = self.win.month_pane
+        self.assertFalse(pane.empty_hint.winfo_manager())  # rows shown, no hint
+        pane._set_month("2027-01")
+        self.root.update_idletasks()
+        self.assertEqual(self._rows(), 0)
+        self.assertTrue(pane.empty_hint.winfo_manager())
+        self.assertIn("2027-12", pane.empty_msg.cget("text"))
+        pane.empty_go.invoke()
+        self.assertEqual(self.win.selected_month, "2027-12")
+        self.assertFalse(pane.empty_hint.winfo_manager())
+
     def test_wizard_card_details_step(self):
         import tkinter as tk
 

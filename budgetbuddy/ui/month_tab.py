@@ -13,7 +13,13 @@ from budgetbuddy.months import (
     parse_month,
     surrounding_months,
 )
-from budgetbuddy.monthview import SECTION_TITLES, SECTIONS, build_month, month_entry
+from budgetbuddy.monthview import (
+    SECTION_TITLES,
+    SECTIONS,
+    build_month,
+    month_entry,
+    nearest_month_with_items,
+)
 from budgetbuddy.ui.audit_panel import AuditPanel
 from budgetbuddy.ui.cell_edit import CellEditor, CellTip
 from budgetbuddy.ui.dialogs import table_with_scroll
@@ -71,6 +77,13 @@ class MonthPane:
         self.tree.column("#0", width=24, stretch=False)
         self.split.grid(row=1, column=0, sticky="nsew", pady=8)
         self.split.add(holder, weight=3)
+        # Shown over the empty table when no item is in range this month.
+        self.empty_hint = ttk.Frame(holder, padding=16)
+        self.empty_msg = ttk.Label(self.empty_hint, text="", justify="center", wraplength=520)
+        self.empty_msg.pack()
+        self.empty_go = ttk.Button(self.empty_hint, text="Go", command=self._go_to_items)
+        self.empty_go.pack(pady=(8, 0))
+        self._items_month: str | None = None
         self.audit = AuditPanel(self.host, self.split, self.refresh)
         self.audit.frame.bind("<<AuditHide>>", self._hide_audit)
 
@@ -162,6 +175,7 @@ class MonthPane:
         if hasattr(self, "audit"):
             self.audit.data_changed(self.host.selected_month)
         if not self.host.selected_month:
+            self._show_empty_hint(False)
             return
         data = build_month(self.host.store, self.host.selected_month)
         totals = data["totals"]
@@ -216,9 +230,26 @@ class MonthPane:
                     ("Same name, shown this month: " + "; ".join(row.overlap_with)) if row.overlap_with else "",
                 )
         self._fit_columns()
+        self._show_empty_hint(not tree.get_children())
         self._sync_buttons()
         if getattr(self.host, "proj_pane", None):
             self.host.proj_pane.refresh()
+
+    def _show_empty_hint(self, empty: bool) -> None:
+        month = self.host.selected_month
+        target = nearest_month_with_items(self.host.store, month) if empty and month else None
+        self._items_month = target
+        if target is None:
+            self.empty_hint.place_forget()
+            return
+        when = "start" if target > month else "end"
+        self.empty_msg.configure(text=f"Nothing in {month}. Your items {when} in {target}.")
+        self.empty_go.configure(text=f"Go to {target}")
+        self.empty_hint.place(relx=0.5, rely=0.35, anchor="center")
+
+    def _go_to_items(self) -> None:
+        if self._items_month:
+            self._set_month(self._items_month)
 
     def _fit_columns(self) -> None:
         from tkinter import font as tkfont

@@ -125,6 +125,19 @@ class SheetImportTests(unittest.TestCase):
         self.assertEqual(counts["created"], 0)
         self.assertEqual(len(self.store.entities()), n)
 
+    def test_nearest_month_with_items(self):
+        from budgetbuddy.monthview import nearest_month_with_items
+
+        self.assertIsNone(nearest_month_with_items(self.store, "2027-01"))  # no items at all
+        apply_plan(self.store, build_plan(self.path))
+        self.assertIsNone(nearest_month_with_items(self.store, "2026-02"))  # items are in range
+        self.assertEqual(nearest_month_with_items(self.store, "2025-06"), "2026-01")  # before: first start
+        for ent in self.store.entities():  # after: every item ended -> latest end month
+            if ent.end_month is None:
+                self.store.conn.execute("UPDATE entities SET end_month='2026-05' WHERE id=?", (ent.id,))
+        self.assertEqual(nearest_month_with_items(self.store, "2026-09"), "2026-05")
+        self.assertEqual(nearest_month_with_items(self.store, "2025-12"), "2026-01")
+
 
 if __name__ == "__main__":
     unittest.main()

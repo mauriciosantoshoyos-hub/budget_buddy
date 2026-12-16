@@ -334,7 +334,7 @@ All actions work without a mouse. Shortcuts are shown in button tooltips and in 
 
 ## **5.2 Editing ("editable at the push of a button")**
 
-* **Inline edit:** double-click a cell (or `F2` for the Amount / Balance cell) → an `Entry`/`Combobox` over that cell; `Enter` saves, `Escape` cancels. Inline-editable cells are Name, Amount / Balance, Pay from / to, Day, and Detail when it holds a category. Day and Pay from / to are inline-editable only on kinds that have them; on checking rows they are blank and not editable. All other cells are not inline-editable. Section rows aren't editable. Inline edits of `Pay from / to` or `Day` trigger the past-months question (§4.0c) when applicable; cancelling it aborts the edit.  
+* **Double-click** a row opens the Edit dialog (§4.0b); cells are not edited in place by clicking. **Inline edit:** `F2` on the selected row → an `Entry` over its Amount / Balance cell; `Enter` saves, `Escape` cancels. Section rows aren't editable.  
 * Status and Notes cells react to a single click only (§5.3, §5.2a); a double-click on them does nothing extra.  
 * **Edit dialog:** the `Edit` button or `Enter` on a row opens the full Edit dialog for that entity.  
 * **Deactivate dialog (`Deactivate…`):** modal dialog (per §5.1a) with an `end_month` field pre-filled with the selected month, validated per §4.0d. If deactivating a `checking` or `card` with dependents running past `end_month`, it shows the §4.0 warning listing them. `Save` (or `Ctrl+Enter`) sets `end_month` as one undo step; `Cancel`/`Escape` discards.  

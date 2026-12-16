@@ -414,11 +414,20 @@ class MainWindow:
             return
         self.undo.clear()
         self.month_pane.audit.clear()
-        self.month_pane._fill_months()
-        self.month_pane.refresh()
+        moved = ""
+        month = self.selected_month
+        if not month or month < plan.first:
+            # The imported items start after the month on screen: show their first month.
+            self.month_pane._set_month(plan.first)
+            moved = f"\n\nShowing {plan.first}, the first imported month."
+        else:
+            self.month_pane._fill_months()
+            self.month_pane.refresh()
         self.proj_pane.refresh()
         messagebox.showinfo(
-            APP_NAME, f"Added {counts['created']} items ({counts['reused']} already existed).", parent=self.root
+            APP_NAME,
+            f"Added {counts['created']} items ({counts['reused']} already existed).{moved}",
+            parent=self.root,
         )
 
     def _data_replaced(self) -> None:

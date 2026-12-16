@@ -40,6 +40,25 @@ def is_card_charge(entity: Entity) -> bool:
     return entity.kind == "expense" and entity.extra.get("pay_from_kind") == "card"
 
 
+def nearest_month_with_items(store: Store, month: str) -> str | None:
+    """When no item is in range in `month`, the closest month that has one (None otherwise)."""
+    entities = store.entities()
+    if not entities or any(e.is_in_range(month) for e in entities):
+        return None
+    later = [e.start_month for e in entities if e.start_month > month]
+    earlier = [e.end_month for e in entities if e.end_month and e.end_month < month]
+    after = min(later) if later else None
+    before = max(earlier) if earlier else None
+    if after is None or before is None:
+        return after or before
+
+    def distance(m: str) -> int:
+        (ya, ma), (yb, mb) = (int(x) for x in m.split("-")), (int(x) for x in month.split("-"))
+        return abs((ya - yb) * 12 + ma - mb)
+
+    return after if distance(after) <= distance(before) else before
+
+
 def attach_kinds(store: Store, entity: Entity) -> Entity:
     if entity.pay_from is not None and "pay_from_kind" not in entity.extra:
         entity.extra["pay_from_kind"] = _kind_of(store, entity.pay_from)
