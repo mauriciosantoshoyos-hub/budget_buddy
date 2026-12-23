@@ -20,6 +20,7 @@ from budgetbuddy.gnucash import Book
 from budgetbuddy.ui.dialogs import table_with_scroll
 
 TYPE_LABEL = {
+    "book_error": "Book error",
     "untracked": "Untracked",
     "missing": "Missing",
     "amount_drift": "Amount drift",
@@ -216,7 +217,7 @@ class AuditPanel:
         able(self.btn_add, fresh and ftype == "untracked")
         able(self.btn_update, fresh and ftype == "amount_drift" and f is not None and bool(f.can_update_amount))
         able(self.btn_sync, fresh and ftype == "balance_drift")
-        able(self.btn_ignore, f is not None)
+        able(self.btn_ignore, f is not None and ftype != "book_error")
         self.btn_ignore.configure(text="Unignore" if f is not None and f.ignored else "Ignore")
         able(self.btn_rerun, self.host.selected_month is not None)
 

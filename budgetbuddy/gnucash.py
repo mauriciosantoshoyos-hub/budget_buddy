@@ -16,7 +16,7 @@ import tempfile
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
@@ -121,6 +121,22 @@ class BookTx:
 
 
 @dataclass(frozen=True, slots=True)
+class BookProblem:
+    """A book transaction the app can't read correctly (shown as a Book error, §6.4).
+
+    tx_guid: the transaction's GUID.
+    description: its description (payee), as stored.
+    post_date: its stored post date text, as stored ("" when blank).
+    reason: what's wrong, in plain words.
+    """
+
+    tx_guid: str
+    description: str
+    post_date: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class BookData:
     """A read-only snapshot of a book for one date window.
 
@@ -131,6 +147,9 @@ class BookData:
     transactions: those transactions, in the book's own read order.
     opening: account GUID -> exact sum of its split quantities posted before the window.
     active: GUIDs of accounts with at least one non-zero split anywhere in the book.
+    problems: transactions anywhere in the book that can't be read correctly (a
+        split with no amount, or a date that can't be read). Their unreadable parts
+        count as $0 / outside the window, so the audit shows them instead (§6.4).
     """
 
     chart: BookChart
@@ -139,6 +158,43 @@ class BookData:
     transactions: tuple[BookTx, ...] = ()
     opening: Mapping[str, Decimal] = field(default_factory=lambda: MappingProxyType({}))
     active: frozenset[str] = frozenset()
+    problems: tuple[BookProblem, ...] = ()
+
+
+def split_problem(num: int | None, denom: int | None) -> str | None:
+    """Return what's wrong with a split's stored amount ``num / denom``, or None if it reads.
+
+    Args:
+        num: the stored quantity numerator (None when blank).
+        denom: the stored quantity denominator (None when blank).
+
+    Returns:
+        "a split has no amount" for a blank part, "a split's amount can't be read"
+        for a zero denominator under a non-zero numerator, else None.
+    """
+    if num is None or denom is None:
+        return "a split has no amount"
+    if denom == 0 and num != 0:
+        return "a split's amount can't be read"
+    return None
+
+
+def date_problem(local_day: str | None) -> str | None:
+    """Return what's wrong with a transaction's date as read, or None when it's a real day.
+
+    Args:
+        local_day: the post date as :func:`local_date` read it (None when blank).
+
+    Returns:
+        "its date can't be read" unless ``local_day`` is a valid ``YYYY-MM-DD``.
+    """
+    if local_day is None:
+        return "its date can't be read"
+    try:
+        date.fromisoformat(local_day)
+    except ValueError:
+        return "its date can't be read"
+    return None
 
 
 def default_currency(accounts: Iterable[BookAccount], root: BookAccount | None) -> str | None:
@@ -594,4 +650,31 @@ def load_book_data(book: Book, first_month: str, last_month: str) -> BookData:
         transactions=txs,
         opening=MappingProxyType({guid: _exact_sum(pairs) for guid, pairs in before.items()}),
         active=active,
+        problems=read_problems(book),
+    )
+
+
+def read_problems(book: Book) -> tuple[BookProblem, ...]:
+    """Read every transaction in the book that can't be read correctly (shell).
+
+    Args:
+        book: the open book.
+
+    Returns:
+        One problem per broken transaction (template transactions left out), the
+        first reason found, ordered by description then GUID.
+    """
+    reasons: dict[str, tuple[str, str, str]] = {}
+    for r in book.conn.execute(
+        """SELECT t.guid, t.description, t.post_date, s.account_guid, s.quantity_num, s.quantity_denom
+           FROM transactions t JOIN splits s ON s.tx_guid = t.guid"""
+    ):
+        if r[0] in reasons or is_template(book.chart, r[3]):
+            continue
+        why = date_problem(local_date(r[2])) or split_problem(r[4], r[5])
+        if why is not None:
+            reasons[r[0]] = (str(r[1] or ""), str(r[2] or ""), why)
+    return tuple(
+        BookProblem(guid, desc, stamp, why)
+        for guid, (desc, stamp, why) in sorted(reasons.items(), key=lambda kv: (kv[1][0].casefold(), kv[0]))
     )

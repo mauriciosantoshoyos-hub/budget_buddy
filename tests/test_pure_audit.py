@@ -439,3 +439,34 @@ class WizardPlanTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BookErrorPureTests(unittest.TestCase):
+    def test_split_and_date_problems(self):
+        from budgetbuddy.gnucash import date_problem, split_problem
+
+        self.assertIsNone(split_problem(4500, 100))
+        self.assertIsNone(split_problem(0, 0))  # a $0 split with no denominator still reads as $0
+        self.assertEqual(split_problem(None, 100), "a split has no amount")
+        self.assertEqual(split_problem(4500, None), "a split has no amount")
+        self.assertEqual(split_problem(700, 0), "a split's amount can't be read")
+        self.assertIsNone(date_problem("2026-02-28"))
+        self.assertEqual(date_problem("2026-02-30"), "its date can't be read")
+        self.assertEqual(date_problem("not a dat"), "its date can't be read")
+        self.assertEqual(date_problem(None), "its date can't be read")
+
+    def test_run_audit_shows_each_book_problem(self):
+        from budgetbuddy.gnucash import BookProblem
+
+        broken = dataclasses.replace(
+            book(), problems=(BookProblem("t9", "  ", "", "a split has no amount"),
+                              BookProblem("t8", "Water", "2026-03-05 10:59:00", "its date can't be read"))
+        )
+        r = run_audit(data(), broken, "2026-03")
+        self.assertEqual(
+            [(f.finding_type, f.message, f.ignored) for f in r.findings[:2]],
+            [
+                ("book_error", "(no description): a split has no amount; fix it in GnuCash", False),
+                ("book_error", "Water (2026-03-05 10:59:00): its date can't be read; fix it in GnuCash", False),
+            ],
+        )

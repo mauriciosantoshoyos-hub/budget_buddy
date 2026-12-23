@@ -28,6 +28,7 @@ from budgetbuddy.gnucash import (
     DEBT_TYPES,
     Book,
     BookData,
+    BookProblem,
     BookSplit,
     BookTx,
     balance_on,
@@ -48,8 +49,9 @@ from budgetbuddy.snapshot import (
     load,
 )
 
-FINDING_TYPES = ("untracked", "missing", "amount_drift", "balance_drift", "stale", "link_broken")
+FINDING_TYPES = ("book_error", "untracked", "missing", "amount_drift", "balance_drift", "stale", "link_broken")
 FINDING_LABELS = {
+    "book_error": "Book error",
     "untracked": "Untracked",
     "missing": "Missing",
     "amount_drift": "Amount drift",
@@ -386,6 +388,26 @@ def _assign(pairs: Iterable[_Pair]) -> dict[tuple[int, str], int]:
 # -- findings -------------------------------------------------------------------
 
 
+def _book_error(problem: BookProblem) -> Finding:
+    """Return the Book error finding for a book transaction the app can't read (§6.4).
+
+    Args:
+        problem: the broken transaction and what's wrong with it.
+
+    Returns:
+        A finding naming the transaction by description and stored date, so it
+        can be found and fixed in GnuCash. Its unreadable parts count as $0 /
+        outside every window, which may cause other findings too.
+    """
+    name = problem.description.strip() or "(no description)"
+    when = f" ({problem.post_date})" if problem.post_date else ""
+    return Finding(
+        "book_error",
+        f"{name}{when}: {problem.reason}; fix it in GnuCash",
+        description=name,
+    )
+
+
 def _ignored(ignored: Sequence[Ignore], f: Finding) -> Finding:
     """``f`` with ``ignored`` (and, for Stale, ``ignore_month``) set from the ignores (§6.4).
 
@@ -548,6 +570,7 @@ def run_audit(data: BudgetData, book: BookData | None, month: str) -> AuditResul
     """
     if book is None:
         return AuditResult((), 0)
+    errors = [_book_error(p) for p in book.problems]
     inrange = [e for e in data.entities if e.is_in_range(month)]
     not_linked = sum(not _is_linked(data, e) for e in inrange)
     groups = _groups(book, *_read_days(data, month))
@@ -561,7 +584,8 @@ def run_audit(data: BudgetData, book: BookData | None, month: str) -> AuditResul
     findings = [f for e in inrange for f in _entity_findings(data, book, e, month, assignments, groups)]
     # Detection has already left out groups a linked entity tracks.
     findings += [_untracked(c) for c in detect_recurring(data, book, month)]
-    marked = [_ignored(data.ignored, f) for f in findings]
+    # A Book error can't be ignored: it stays until the entry is fixed in GnuCash.
+    marked = errors + [_ignored(data.ignored, f) for f in findings]
     order = {t: i for i, t in enumerate(FINDING_TYPES)}
     names = {e.id: e.name.casefold() for e in data.entities}
     marked.sort(

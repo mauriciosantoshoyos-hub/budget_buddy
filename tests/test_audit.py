@@ -232,3 +232,40 @@ class AuditTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BookErrorTests(AuditTests):
+    """A broken book entry is shown as a Book error, never dropped silently (§6.4)."""
+
+    def setUp(self):
+        super().setUp()
+        self.book.close()
+        c = sqlite3.connect(self.path)
+        c.execute("INSERT INTO transactions VALUES ('bad1', '2026-03-05 10:59:00', '2026-03-05 11:00:00', 'Water bill')")
+        c.execute("INSERT INTO splits VALUES ('bad1s0', 'bad1', 'bank', NULL, 100, NULL, 100)")
+        c.execute("INSERT INTO splits VALUES ('bad1s1', 'bad1', 'food', 4500, 100, 4500, 100)")
+        c.execute("INSERT INTO transactions VALUES ('bad2', 'not a date', '2026-03-06 11:00:00', 'Cash')")
+        c.execute("INSERT INTO splits VALUES ('bad2s0', 'bad2', 'bank', -2000, 100, -2000, 100)")
+        c.execute("INSERT INTO transactions VALUES ('bad3', '2026-03-07 10:59:00', '2026-03-07 11:00:00', 'Odd')")
+        c.execute("INSERT INTO splits VALUES ('bad3s0', 'bad3', 'bank', 700, 0, 700, 0)")
+        # A scheduled-transaction template with no amount is not a real entry.
+        c.execute("INSERT INTO transactions VALUES ('tpl', '2026-03-08 10:59:00', '2026-03-08 11:00:00', 'Template')")
+        c.execute("INSERT INTO splits VALUES ('tpls0', 'tpl', 'tbank', NULL, 100, NULL, 100)")
+        c.commit()
+        c.close()
+        self.book = Book(self.path)
+
+    def test_broken_entries_are_listed_first_and_cannot_be_ignored(self):
+        r = self.audit()
+        errors = self.by(r, "book_error")
+        self.assertEqual(
+            [f.message for f in errors],
+            [
+                "Cash (not a date): its date can't be read; fix it in GnuCash",
+                "Odd (2026-03-07 10:59:00): a split's amount can't be read; fix it in GnuCash",
+                "Water bill (2026-03-05 10:59:00): a split has no amount; fix it in GnuCash",
+            ],
+        )
+        self.assertEqual(r.findings[: len(errors)], tuple(errors))  # listed first
+        self.assertEqual(self.by(self.audit("2026-01"), "book_error"), errors)  # any month
+        self.assertTrue(all(not f.ignored for f in errors))
