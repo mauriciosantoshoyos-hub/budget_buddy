@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from budgetbuddy.db import create_new_db
-from budgetbuddy.detect import _median, detect_recurring
+from budgetbuddy.detect import _median, detect_recurring_from
 from budgetbuddy.errors import ValidationError
 from budgetbuddy.gnucash import Book, local_date
 from budgetbuddy.model import Store
@@ -119,7 +119,7 @@ class ForeignAccountTests(_Base):
         with self.assertRaises(ValidationError):
             import_book_accounts(self.store, self.book, "2026-04", ["eurbank"])
         import_book_accounts(self.store, self.book, "2026-04", ["bank"])
-        names = [c.name for c in detect_recurring(self.store, self.book, "2026-04")]
+        names = [c.name for c in detect_recurring_from(self.store, self.book, "2026-04")]
         self.assertIn("Food", names)
         self.assertNotIn("Paris", names)
         self.assertNotIn("Paris Rent", names)

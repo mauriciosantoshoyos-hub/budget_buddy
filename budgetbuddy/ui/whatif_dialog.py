@@ -139,7 +139,7 @@ class WhatIfDialog:
         self.edit_label.configure(text=f"{row.label} from {row.effective}")
         hint = ""
         if row.kind == "card" and row.field == "amount":
-            auto = card_charges_total(self.store, row.entity_id, row.effective)
+            auto = card_charges_total(self.data, row.entity_id, row.effective)
             hint = f"Blank = auto (auto {format_money(auto)} in {row.effective})"
         self.hint.configure(text=hint)
         self.err.configure(text="")

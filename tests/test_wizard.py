@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from budgetbuddy.db import create_new_db
-from budgetbuddy.detect import detect_recurring
+from budgetbuddy.detect import detect_recurring_from
 from budgetbuddy.gnucash import Book
 from budgetbuddy.model import Store
 from budgetbuddy.wizard import import_book_accounts, import_recurring
@@ -81,7 +81,7 @@ class WizardTests(unittest.TestCase):
 
     def test_detects_past_monthly_expense(self) -> None:
         import_book_accounts(self.store, self.book, "2026-03", ["bank"])
-        found = detect_recurring(self.store, self.book, "2026-03")
+        found = detect_recurring_from(self.store, self.book, "2026-03")
         groceries = next(c for c in found if c.name == "Groceries")
         self.assertEqual(groceries.kind, "expense")
         self.assertEqual(groceries.frequency, "monthly")

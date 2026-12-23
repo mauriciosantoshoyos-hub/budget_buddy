@@ -5,10 +5,11 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from budgetbuddy.detect import detect_recurring
+from budgetbuddy.detect import detect_recurring_from
 from budgetbuddy.errors import BookError, ValidationError
 from budgetbuddy.gnucash import Book
 from budgetbuddy.money import format_money, parse_money
+from budgetbuddy.snapshot import load
 from budgetbuddy.ui.dialogs import (
     bind_dialog_keys,
     bound_toplevel,
@@ -25,6 +26,7 @@ from budgetbuddy.wizard import (
     import_recurring,
     linked_account_guids,
     linked_choice,
+    load_wizard_book,
 )
 
 
@@ -145,14 +147,15 @@ def import_from_gnucash(host) -> None:
         ),
     )
     card.grid(row=2, column=0, sticky="nsew", pady=8)
-    already = linked_account_guids(host.store)
+    already = linked_account_guids(host.store.entities())
+    book_data = load_wizard_book(book, month)
     kind_label = {"BANK": "checking", "CREDIT": "card", "LIABILITY": "loan"}
     ticked: set[str] = set()
     unused: set[str] = set()
     day1_names: list[str] = []
     for acc in sorted(book.step1_accounts(), key=lambda a: a.path.casefold()):
         disabled = acc.guid in already
-        info = account_summary(book, acc.guid, month)
+        info = account_summary(book_data, acc.guid, month)
         if not info["used"]:
             unused.add(acc.guid)
             bal_text = "no transactions"
@@ -237,6 +240,7 @@ def _step1_details(host, win, book, month: str, picked) -> None:
     win.unbind("<Control-a>")  # step 1's Select all: its table is gone
     settings = host.store.settings()
     tolerance = {"pct": str(settings["tolerance_pct"]), "abs_cents": int(settings["tolerance_abs"])}
+    book_data = load_wizard_book(book, month)
     body, buttons = dialog_shell(win, host.appearance)
     ttk.Label(
         body,
@@ -258,7 +262,7 @@ def _step1_details(host, win, book, month: str, picked) -> None:
     rows = {}
     for r, acc in enumerate([a for a in picked if a.account_type != "BANK"], start=2):
         kind = GNUCASH_KIND[acc.account_type]
-        d = debt_defaults(book, acc.guid, month, kind=kind, **tolerance)
+        d = debt_defaults(book_data, acc.guid, month, kind=kind, **tolerance)
         ttk.Label(body, text=acc.name).grid(row=r, column=0, sticky="w", padx=4, pady=2)
         ttk.Label(body, text=kind).grid(row=r, column=1, sticky="w", padx=4)
         apr = ttk.Entry(body, width=8)
@@ -338,7 +342,8 @@ def _step1_details(host, win, book, month: str, picked) -> None:
 def _step2(host, win, book, month: str, accounts_created) -> None:
     for child in win.winfo_children():
         child.destroy()
-    candidates = detect_recurring(host.store, book, month)
+    candidates = detect_recurring_from(host.store, book, month)
+    data = load(host.store)
     frm = _wizard_frame(win)
     ttk.Label(
         frm,
@@ -367,7 +372,7 @@ def _step2(host, win, book, month: str, accounts_created) -> None:
     for idx, cand in enumerate(candidates):
         iid = str(idx)
         by_iid[iid] = cand
-        picks[iid] = linked_choice(host.store, month, cand)
+        picks[iid] = linked_choice(data, month, cand)
         tree.insert(
             "",
             "end",
@@ -392,7 +397,7 @@ def _step2(host, win, book, month: str, accounts_created) -> None:
         if not sel:
             return
         cand = by_iid[sel[0]]
-        options = account_choices(host.store, month, cand.kind)
+        options = account_choices(data, month, cand.kind)
         pick_ids[:] = [e.id for e in options]
         pick_box.configure(values=[e.name for e in options])
         pick_label.configure(text=f"{'Pay from' if cand.kind == 'expense' else 'Deposit to'} for {cand.name}:")

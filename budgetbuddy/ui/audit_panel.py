@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -9,7 +10,7 @@ from budgetbuddy.audit import (
     FINDING_TYPES,
     Finding,
     ignore_finding,
-    run_audit,
+    run_audit_from,
     sync_balance,
     unignore_finding,
     update_amount,
@@ -140,14 +141,14 @@ class AuditPanel:
             self.status_var.set(problem or "")
             return False
         try:
-            result = run_audit(self.host.store, month, book)
+            result = run_audit_from(self.host.store, month, book)
         except Exception as exc:  # noqa: BLE001 - corrupt book etc.
             self.status_var.set(f"Can't read book: {exc}")
             return False
         finally:
             book.close()
         self.month = month
-        self.findings = result.findings
+        self.findings = list(result.findings)
         self.not_linked = result.not_linked
         self.out_of_date = False
         self._fill()
@@ -246,7 +247,10 @@ class AuditPanel:
                 unignore_finding(self.host.store, f)
             else:
                 ignore_finding(self.host.store, f)
-        f.ignored = not f.ignored
+        # Findings are frozen: swap in a copy with the new flag, keeping the selection on it.
+        flipped = dataclasses.replace(f, ignored=not f.ignored)
+        self.findings = [flipped if x is f else x for x in self.findings]
+        self._by_iid = {k: (flipped if v is f else v) for k, v in self._by_iid.items()}
         self._changed()
 
     def update_amount(self) -> None:
@@ -275,10 +279,11 @@ class AuditPanel:
         f = self._selected()
         if f is None or self.out_of_date or self.month is None or getattr(f, "candidate", None) is None:
             return
+        from budgetbuddy.snapshot import load
         from budgetbuddy.ui.entity_dialog import entity_dialog
         from budgetbuddy.wizard import candidate_fields
 
-        fields = candidate_fields(self.host.store, self.month, f.candidate)
+        fields = candidate_fields(load(self.host.store), self.month, f.candidate)
         type_id = fields.pop("type_id")
         with self.host.undo.action(self.host.store.conn):
             saved = entity_dialog(

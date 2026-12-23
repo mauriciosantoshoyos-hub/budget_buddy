@@ -5,7 +5,8 @@ from pathlib import Path
 
 from budgetbuddy.db import create_new_db
 from budgetbuddy.model import Store
-from budgetbuddy.monthview import build_month, section_key
+from budgetbuddy.monthview import attach_kinds, build_month, section_key
+from budgetbuddy.snapshot import load
 
 
 class MonthViewTests(unittest.TestCase):
@@ -76,15 +77,15 @@ class MonthViewTests(unittest.TestCase):
                 "deposit_to": checking.id,
             }
         )
-        data = build_month(self.store, "2026-01")
-        self.assertEqual(section_key(rent, self.store), "spent_from_checking")
-        self.assertEqual(section_key(spotify, self.store), "charged_to_cards")
-        self.assertEqual(data["totals"]["income"], 200000)
-        self.assertEqual(data["totals"]["expenses"], 91200)
-        self.assertEqual(data["totals"]["due"], 91200)
-        self.assertEqual(data["totals"]["charged_to_cards"], 1200)
-        self.assertEqual(data["totals"]["left_over"], 108800)
-        visa_row = data["rows"]["credit_cards"][0]
+        data = build_month(load(self.store), "2026-01")
+        self.assertEqual(section_key(attach_kinds(load(self.store), rent)), "spent_from_checking")
+        self.assertEqual(section_key(attach_kinds(load(self.store), spotify)), "charged_to_cards")
+        self.assertEqual(data.totals.income, 200000)
+        self.assertEqual(data.totals.expenses, 91200)
+        self.assertEqual(data.totals.due, 91200)
+        self.assertEqual(data.totals.sections["charged_to_cards"], 1200)
+        self.assertEqual(data.totals.left_over, 108800)
+        visa_row = data.rows["credit_cards"][0]
         self.assertEqual(visa_row.amount_cents, 1200)
 
     def test_zero_bill_not_in_paid_due(self):
@@ -107,10 +108,10 @@ class MonthViewTests(unittest.TestCase):
                 "pay_from": checking.id,
             }
         )
-        data = build_month(self.store, "2026-01")
-        self.assertEqual(data["rows"]["spent_from_checking"][0].status, "—")
-        self.assertEqual(data["totals"]["due"], 0)
-        self.assertEqual(data["totals"]["expenses"], 0)
+        data = build_month(load(self.store), "2026-01")
+        self.assertEqual(data.rows["spent_from_checking"][0].status, "—")
+        self.assertEqual(data.totals.due, 0)
+        self.assertEqual(data.totals.expenses, 0)
 
     def test_fork(self):
         checking = self.store.add_entity(

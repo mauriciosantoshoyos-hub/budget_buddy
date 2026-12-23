@@ -300,8 +300,9 @@ class GuiTests(unittest.TestCase):
 
         def income_rows():
             from budgetbuddy.monthview import build_month
+            from budgetbuddy.snapshot import load
 
-            rows = build_month(store, self.win.selected_month or "")["rows"]["income"]
+            rows = build_month(load(store), self.win.selected_month or "").rows["income"]
             return [(r.entity.name, r.day, r.amount_cents) for r in rows]
 
         run("1000")

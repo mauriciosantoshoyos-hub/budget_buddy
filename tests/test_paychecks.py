@@ -25,9 +25,9 @@ from budgetbuddy.snapshot import load
 class DaysTests(unittest.TestCase):
     def test_every_15_days_crosses_months(self):
         days = days_by_month(date(2027, 1, 1), "2027-03")
-        self.assertEqual(days, {"2027-01": [1, 16, 31], "2027-02": [15], "2027-03": [2, 17]})
+        self.assertEqual(days, {"2027-01": (1, 16, 31), "2027-02": (15,), "2027-03": (2, 17)})
         self.assertEqual(sum(map(len, days_by_month(date(2027, 1, 1), "2027-12").values())), 25)
-        self.assertEqual(days_by_month(date(2027, 1, 1), "2027-01", every=14)["2027-01"], [1, 15, 29])
+        self.assertEqual(days_by_month(date(2027, 1, 1), "2027-01", every=14)["2027-01"], (1, 15, 29))
         with self.assertRaises(ValidationError):
             days_by_month(date(2027, 1, 1), "2026-12")
 
@@ -55,8 +55,8 @@ class RowsTests(unittest.TestCase):
         return replace(defaults(self.store, self.store.entity(self.pay.id), "2027-01"), **kw)
 
     def rows(self, month):
-        data = build_month(self.store, month)
-        return [(r.entity.name, r.day, r.amount_cents) for r in data["rows"]["income"]]
+        data = build_month(load(self.store), month)
+        return [(r.entity.name, r.day, r.amount_cents) for r in data.rows["income"]]
 
     def test_rows_follow_the_paychecks_month_by_month(self):
         p = self.plan()

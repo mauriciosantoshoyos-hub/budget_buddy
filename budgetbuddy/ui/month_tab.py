@@ -7,6 +7,7 @@ from tkinter import messagebox, ttk
 
 from budgetbuddy import inline, paychecks
 from budgetbuddy.errors import ValidationError
+from budgetbuddy.model import Entity
 from budgetbuddy.money import format_money
 from budgetbuddy.months import (
     FIRST_MONTH,
@@ -24,6 +25,7 @@ from budgetbuddy.monthview import (
     nearest_month_with_items,
 )
 from budgetbuddy.paychecks import can_calculate
+from budgetbuddy.snapshot import BudgetData, load
 from budgetbuddy.ui.audit_panel import AuditPanel
 from budgetbuddy.ui.cell_edit import CellEditor, CellTip
 from budgetbuddy.ui.dialogs import table_with_scroll
@@ -215,24 +217,25 @@ class MonthPane:
         if not self.host.selected_month:
             self._show_empty_hint(False)
             return
-        data = build_month(self.host.store, self.host.selected_month)
-        totals = data["totals"]
+        snap = load(self.host.store)
+        data = build_month(snap, self.host.selected_month)
+        totals = data.totals
         self.totals_var.set(
-            f"Checking {format_money(totals['checking'])}   "
-            f"Income {format_money(totals['income'])}   "
-            f"Expenses {format_money(totals['expenses'])}   "
-            f"Paid {format_money(totals['paid'])}   "
-            f"Due {format_money(totals['due'])}   "
-            f"Left over {format_money(totals['left_over'])}   "
-            f"End checking {format_money(totals['end_checking'])}"
+            f"Checking {format_money(totals.checking)}   "
+            f"Income {format_money(totals.income)}   "
+            f"Expenses {format_money(totals.expenses)}   "
+            f"Paid {format_money(totals.paid)}   "
+            f"Due {format_money(totals.due)}   "
+            f"Left over {format_money(totals.left_over)}   "
+            f"End checking {format_money(totals.end_checking)}"
         )
         pal = self.host.appearance.palette()
         tree.tag_configure("due", background=pal["due"])
         for key in SECTIONS:
-            rows = data["rows"][key]
+            rows = data.rows[key]
             if not rows:
                 continue
-            total = totals.get(key, 0)
+            total = totals.sections[key]
             iid = tree.insert(
                 "",
                 "end",
@@ -266,7 +269,7 @@ class MonthPane:
                 )
                 self._entity_ids[child] = row.entity.id
                 self._row_info[child] = (
-                    self._notes_text(row.entity),
+                    self._notes_text(snap, row.entity),
                     ("Same name, shown this month: " + "; ".join(row.overlap_with)) if row.overlap_with else "",
                 )
         self._fit_columns()
@@ -277,7 +280,7 @@ class MonthPane:
 
     def _show_empty_hint(self, empty: bool) -> None:
         month = self.host.selected_month
-        target = nearest_month_with_items(self.host.store, month) if empty and month else None
+        target = nearest_month_with_items(load(self.host.store), month) if empty and month else None
         self._items_month = target
         if target is None:
             self.empty_hint.place_forget()
@@ -351,7 +354,7 @@ class MonthPane:
         for btn in (self.btn_edit, self.btn_del, self.btn_deact):
             btn.state(state)
         eid = self._selected_entity_id()
-        pay_ok = eid is not None and can_calculate(attach_kinds(self.host.store, self.host.store.entity(eid)))
+        pay_ok = eid is not None and can_calculate(attach_kinds(load(self.host.store), self.host.store.entity(eid)))
         self.btn_pay.state(["!disabled"] if pay_ok else ["disabled"])
 
     def _undoable(self):
@@ -438,7 +441,7 @@ class MonthPane:
         eid = self._selected_entity_id()
         if eid is None:
             return
-        ent = attach_kinds(self.host.store, self.host.store.entity(eid))
+        ent = attach_kinds(load(self.host.store), self.host.store.entity(eid))
         if not can_calculate(ent):
             return
         def done() -> None:
@@ -562,7 +565,7 @@ class MonthPane:
         col = f"#{MONTH_COLUMNS.index(key) + 1}"
         if not self.tree.bbox(iid, col):
             return False
-        start = inline.start_editor(store, ent, key, month)
+        start = inline.start_editor(load(store), ent, key, month)
         choices = None if start.choices is None else [label for _i, label in start.choices]
 
         def commit(text: str) -> str | None:
@@ -616,13 +619,14 @@ class MonthPane:
 
     # -- cell tooltips (§4.0c overlap ⚠, §5.2a notes) ------------------------
 
-    def _notes_text(self, ent) -> str:
+    def _notes_text(self, snap: BudgetData, ent: Entity) -> str:
+        """Return the Notes tooltip: the first line of the Always and this-month notes."""
         lines = []
         if ent.notes and ent.notes.strip():
             lines.append("Always: " + ent.notes.strip().splitlines()[0])
-        entry = month_entry(self.host.store, ent.id, self.host.selected_month)
-        if entry and entry["note"] and entry["note"].strip():
-            lines.append("This month: " + entry["note"].strip().splitlines()[0])
+        entry = month_entry(snap, ent.id, self.host.selected_month)
+        if entry and entry.note and entry.note.strip():
+            lines.append("This month: " + entry.note.strip().splitlines()[0])
         return "\n".join(lines)
 
     def _hover(self, event) -> None:

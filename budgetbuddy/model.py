@@ -618,8 +618,9 @@ class Store:
         so writing a note never changes Paid/Due.
         """
         from budgetbuddy.monthview import attach_kinds, is_bill, is_card_charge
+        from budgetbuddy.snapshot import load
 
-        ent = attach_kinds(self, self.entity(entity_id))
+        ent = attach_kinds(load(self), self.entity(entity_id))
         this_month = this_month.rstrip()
         always = always.rstrip()
         row = self.conn.execute(
@@ -647,11 +648,13 @@ class Store:
             is_bill,
             is_card_charge,
         )
+        from budgetbuddy.snapshot import load
 
-        ent = attach_kinds(self, self.entity(entity_id))
+        data = load(self)
+        ent = attach_kinds(data, self.entity(entity_id))
         if is_card_charge(ent) or not is_bill(ent) or not ent.is_in_range(month):
             return False
-        if not amount_for(self, ent, month):
+        if not amount_for(data, ent, month):
             return False
         row = self.conn.execute(
             "SELECT paid FROM month_entries WHERE entity_id = ? AND month = ?", (entity_id, month)

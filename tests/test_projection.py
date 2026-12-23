@@ -47,18 +47,18 @@ class ProjectionTests(unittest.TestCase):
         self.store.add_entity({'type_id':self._type('Monthly Income').id,'name':'Pay','start_month':'2026-01','amount':300000,'deposit_day':15,'deposit_to':c.id})
         self.store.add_entity({'type_id':self._type('Monthly Expense').id,'name':'Rent','start_month':'2026-01','amount':200000,'due_day':1,'pay_from':c.id})
         def row(m):
-            r=build_month(self.store,m)['rows']['checking'][0]; return r.amount_cents,r.detail
+            r=build_month(load(self.store),m).rows['checking'][0]; return r.amount_cents,r.detail
         self.assertEqual(row('2026-01'),(50000,'as of 2026-01'))
         self.assertEqual(row('2026-03'),(250000,'carried from 2026-01'))  # +$1000 a month
         ent=self.store.entity(c.id)
-        self.assertEqual(inline.start_editor(self.store,ent,'amount','2026-03').text,'$2,500.00')
-        self.assertFalse(inline._save_amount(self.store,ent,'2500','2026-03'))  # unchanged: no re-anchor
+        self.assertEqual(inline.start_editor(load(self.store),ent,'amount','2026-03').text,'$2,500.00')
+        self.assertFalse(inline.save(self.store,ent.id,'amount','2500','2026-03',lambda: None).changed)  # unchanged: no re-anchor
         self.assertEqual(self.store.entity(c.id).balance_as_of,'2026-01')
-        self.assertTrue(inline._save_amount(self.store,ent,'900','2026-03'))  # the real balance
+        self.assertTrue(inline.save(self.store,ent.id,'amount','900','2026-03',lambda: None).changed)  # the real balance
         self.assertEqual(row('2026-03'),(90000,'as of 2026-03'))
         self.assertEqual(row('2026-05'),(290000,'carried from 2026-03'))
-        totals=build_month(self.store,'2026-05')['totals']
-        self.assertEqual((totals['checking'],totals['spent_from_checking']),(290000,200000))  # Rent subtotal
+        totals=build_month(load(self.store),'2026-05').totals
+        self.assertEqual((totals.checking,totals.sections['spent_from_checking']),(290000,200000))  # Rent subtotal
     def test_payment_capped_at_what_is_owed_and_end_checking_matches_next_month(self):
         from budgetbuddy.monthview import build_month
         c=self.checking(balance=100000)
@@ -67,15 +67,15 @@ class ProjectionTests(unittest.TestCase):
         self.store.add_entity({'type_id':self._type('Monthly Expense').id,'name':'Gas','start_month':'2026-01','amount':34255,'due_day':3,'pay_from':card.id})
         loan=self.store.add_entity({'type_id':self._type('Loan').id,'name':'Car','start_month':'2026-01','balance':60000,'balance_as_of':'2026-01','apr':'0','due_day':10,'pay_from':c.id,'amount':50000})
         def card_row(m):
-            r=next(r for r in build_month(self.store,m)['rows']['credit_cards'] if r.entity.id==card.id); return r.amount_cents,r.detail
+            r=next(r for r in build_month(load(self.store),m).rows['credit_cards'] if r.entity.id==card.id); return r.amount_cents,r.detail
         self.assertEqual(card_row('2026-01'),(34255,'auto $342.55 · owes $342.55 of $350.00'))
-        loan_row=lambda m: next(r for r in build_month(self.store,m)['rows']['loans'] if r.entity.id==loan.id)
+        loan_row=lambda m: next(r for r in build_month(load(self.store),m).rows['loans'] if r.entity.id==loan.id)
         self.assertEqual(loan_row('2026-01').amount_cents,50000)
         self.assertEqual((loan_row('2026-02').amount_cents,loan_row('2026-02').detail),(10000,'$100.00 · last payment $100.00'))
         for m,nxt in (('2026-01','2026-02'),('2026-02','2026-03'),('2026-03','2026-04')):
-            t=build_month(self.store,m)['totals']
-            self.assertEqual(t['end_checking'],t['checking']+t['income']-t['expenses'])
-            self.assertEqual(t['end_checking'],build_month(self.store,nxt)['totals']['checking'],m)
+            t=build_month(load(self.store),m).totals
+            self.assertEqual(t.end_checking,t.checking+t.income-t.expenses)
+            self.assertEqual(t.end_checking,build_month(load(self.store),nxt).totals.checking,m)
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         os.environ['XDG_DATA_HOME']=str(Path(self.tmp.name)/'data')

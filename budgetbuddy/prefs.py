@@ -1,4 +1,9 @@
-"""prefs.json — UI prefs only. Atomic write. Missing/malformed → defaults."""
+"""prefs.json — UI prefs only. Atomic write. Missing/malformed → defaults.
+
+Cleaning is pure: :func:`prefs_from_json` turns whatever the file held into
+usable prefs and :func:`prefs_payload` picks what to write. :func:`load_prefs`
+and :func:`save_prefs` are the shell that reads and writes the file.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +11,7 @@ import json
 import math
 import os
 import stat
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +75,7 @@ def valid_horizon(value: Any) -> bool:
 
 
 def default_prefs() -> dict[str, Any]:
+    """Return a new dict of the default prefs (the caller may change it)."""
     return {
         "text_size": DEFAULT_TEXT_SIZE,
         "theme": DEFAULT_THEME,
@@ -86,6 +93,7 @@ def default_prefs() -> dict[str, Any]:
 
 
 def _load_last_month(value: Any) -> str | None:
+    """A stored ``last_viewed_month`` if it is a valid month, else None."""
     if not isinstance(value, str):
         return None
     try:
@@ -94,15 +102,17 @@ def _load_last_month(value: Any) -> str | None:
         return None
 
 
-def load_prefs(path: Path | None = None) -> dict[str, Any]:
+def prefs_from_json(data: Any) -> dict[str, Any]:
+    """Turn parsed prefs.json into usable prefs (pure).
+
+    Args:
+        data: whatever the file's JSON held; anything but an object gives the defaults.
+
+    Returns:
+        A new prefs dict: the defaults, with each stored value that is valid
+        (clamped for the text size, legacy theme names mapped) in place.
+    """
     prefs = default_prefs()
-    target = path or prefs_path()
-    if not target.exists():
-        return prefs
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return prefs
     if not isinstance(data, dict):
         return prefs
     if "text_size" in data:
@@ -127,18 +137,54 @@ def load_prefs(path: Path | None = None) -> dict[str, Any]:
     return prefs
 
 
-def save_prefs(prefs: dict[str, Any], path: Path | None = None) -> None:
-    target = path or prefs_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(target.parent, stat.S_IRWXU)
-    payload = {
+def prefs_payload(prefs: Mapping[str, Any]) -> dict[str, Any]:
+    """Return what :func:`save_prefs` writes for ``prefs`` (pure).
+
+    Args:
+        prefs: the prefs in use; invalid text size, theme or horizon fall back to defaults.
+
+    Returns:
+        A new dict of the five stored keys.
+    """
+    return {
         "text_size": clamp_text_size(prefs.get("text_size", DEFAULT_TEXT_SIZE)),
         "theme": prefs.get("theme") if prefs.get("theme") in THEMES else DEFAULT_THEME,
         "sections_open": prefs.get("sections_open") or default_prefs()["sections_open"],
         "last_viewed_month": prefs.get("last_viewed_month"),
         "horizon": prefs.get("horizon") if valid_horizon(prefs.get("horizon")) else DEFAULT_HORIZON,
     }
+
+
+def load_prefs(path: Path | None = None) -> dict[str, Any]:
+    """Read prefs.json (shell); a missing or unreadable file gives the defaults.
+
+    Args:
+        path: the file to read; None uses the usual prefs path.
+
+    Returns:
+        A new prefs dict (see :func:`prefs_from_json`).
+    """
+    target = path or prefs_path()
+    if not target.exists():
+        return default_prefs()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return default_prefs()
+    return prefs_from_json(data)
+
+
+def save_prefs(prefs: Mapping[str, Any], path: Path | None = None) -> None:
+    """Write prefs.json atomically, owner-only (shell).
+
+    Args:
+        prefs: the prefs in use (see :func:`prefs_payload` for what is kept).
+        path: the file to write; None uses the usual prefs path.
+    """
+    target = path or prefs_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(target.parent, stat.S_IRWXU)
     tmp = target.with_suffix(target.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(prefs_payload(prefs), indent=2) + "\n", encoding="utf-8")
     os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
     tmp.replace(target)

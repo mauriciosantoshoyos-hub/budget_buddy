@@ -8,7 +8,8 @@ from xml.sax.saxutils import escape
 from budgetbuddy.db import create_new_db
 from budgetbuddy.model import Store
 from budgetbuddy.monthview import build_month
-from budgetbuddy.sheet_import import apply_plan, build_plan, norm
+from budgetbuddy.sheet_import import apply_plan, norm, plan_from_file
+from budgetbuddy.snapshot import load
 
 HEAD = ["Name", "Amount", "Pay From", "Status", "Category", "Due Date", "Note"]
 
@@ -77,7 +78,7 @@ class SheetImportTests(unittest.TestCase):
         self.assertEqual(norm("Amazon CC"), norm("Amazon CC"))
 
     def test_import_matches_spreadsheet(self):
-        plan = build_plan(self.path)
+        plan = plan_from_file(self.path, self.store)
         self.assertEqual((plan.first, plan.last), ("2026-01", "2026-03"))
         counts = apply_plan(self.store, plan)
         e = self.by_name()
@@ -93,14 +94,14 @@ class SheetImportTests(unittest.TestCase):
                          [8000, 9500, 9500])
         self.assertEqual(self.store.amount_in_effect(e["Netflix"].id, "2026-03"), 1700)
         self.assertEqual(counts["created"], len(self.store.entities()))
-        feb = build_month(self.store, "2026-02")["totals"]
+        feb = build_month(load(self.store), "2026-02").totals
         # Mortgage keeps its $1,000 (balance not entered yet); Visa CC owes only its $15 Netflix.
-        self.assertEqual(feb["expenses"], 100000 + 9500 + 1500 + 3000)
-        self.assertEqual(feb["paid"], 100000 + 1500 + 3000)
-        self.assertEqual(feb["income"], 400000)
-        mar = build_month(self.store, "2026-03")
-        self.assertEqual(mar["totals"]["income"], 600000)
-        self.assertEqual(mar["totals"]["paid"], 1700)  # Visa CC: its $17 Netflix charge
+        self.assertEqual(feb.expenses, 100000 + 9500 + 1500 + 3000)
+        self.assertEqual(feb.paid, 100000 + 1500 + 3000)
+        self.assertEqual(feb.income, 400000)
+        mar = build_month(load(self.store), "2026-03")
+        self.assertEqual(mar.totals.income, 600000)
+        self.assertEqual(mar.totals.paid, 1700)  # Visa CC: its $17 Netflix charge
         note = self.store.conn.execute(
             "SELECT note FROM month_entries WHERE entity_id=? AND month='2026-01'", (e["Mortgage"].id,)
         ).fetchone()[0]
@@ -111,7 +112,7 @@ class SheetImportTests(unittest.TestCase):
         from budgetbuddy.db import load_app_data_into
         from budgetbuddy.importdata import empty_dump
 
-        apply_plan(self.store, build_plan(self.path))
+        apply_plan(self.store, plan_from_file(self.path, self.store))
         load_app_data_into(self.store.conn, empty_dump())
         self.store.conn.commit()
         self.assertEqual(self.store.entities(), [])
@@ -120,24 +121,24 @@ class SheetImportTests(unittest.TestCase):
         self.assertTrue(self.store.types())  # default types come back
 
     def test_reimport_does_not_duplicate(self):
-        apply_plan(self.store, build_plan(self.path))
+        apply_plan(self.store, plan_from_file(self.path, self.store))
         n = len(self.store.entities())
-        counts = apply_plan(self.store, build_plan(self.path))
+        counts = apply_plan(self.store, plan_from_file(self.path, self.store))
         self.assertEqual(counts["created"], 0)
         self.assertEqual(len(self.store.entities()), n)
 
     def test_nearest_month_with_items(self):
         from budgetbuddy.monthview import nearest_month_with_items
 
-        self.assertIsNone(nearest_month_with_items(self.store, "2027-01"))  # no items at all
-        apply_plan(self.store, build_plan(self.path))
-        self.assertIsNone(nearest_month_with_items(self.store, "2026-02"))  # items are in range
-        self.assertEqual(nearest_month_with_items(self.store, "2025-06"), "2026-01")  # before: first start
+        self.assertIsNone(nearest_month_with_items(load(self.store), "2027-01"))  # no items at all
+        apply_plan(self.store, plan_from_file(self.path, self.store))
+        self.assertIsNone(nearest_month_with_items(load(self.store), "2026-02"))  # items are in range
+        self.assertEqual(nearest_month_with_items(load(self.store), "2025-06"), "2026-01")  # before: first start
         for ent in self.store.entities():  # after: every item ended -> latest end month
             if ent.end_month is None:
                 self.store.conn.execute("UPDATE entities SET end_month='2026-05' WHERE id=?", (ent.id,))
-        self.assertEqual(nearest_month_with_items(self.store, "2026-09"), "2026-05")
-        self.assertEqual(nearest_month_with_items(self.store, "2025-12"), "2026-01")
+        self.assertEqual(nearest_month_with_items(load(self.store), "2026-09"), "2026-05")
+        self.assertEqual(nearest_month_with_items(load(self.store), "2025-12"), "2026-01")
 
 
 if __name__ == "__main__":

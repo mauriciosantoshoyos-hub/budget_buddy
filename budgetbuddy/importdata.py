@@ -1,8 +1,19 @@
-"""JSON import validation against types rules and stored invariants."""
+"""JSON import validation against types rules and stored invariants.
+
+:func:`validated_dump` takes the parsed export and returns the migrated app
+data, or refuses it; it never touches the user's database or a file, and the
+export passed in is not changed. It loads the export into a private in-memory
+database first, because the schema's column and foreign-key rules and the
+migrations of older exports are SQL. The rules this module adds are the pure
+``check_*`` functions; :func:`validate_loaded` only reads rows for them.
+Writing the result into the real database is the caller's (shell) step.
+"""
 
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Any
 
 from budgetbuddy import SCHEMA_VERSION
@@ -12,10 +23,18 @@ from budgetbuddy.db import (
     schema_version,
 )
 from budgetbuddy.errors import BudgetError, ValidationError
-from budgetbuddy.model import ACCOUNT_KINDS, KINDS, Store, entity_fields
+from budgetbuddy.model import (
+    ACCOUNT_KINDS,
+    KINDS,
+    Entity,
+    EntityType,
+    Store,
+    entity_fields,
+)
 from budgetbuddy.money import MONEY_MAX
 from budgetbuddy.months import parse_month
 from budgetbuddy.monthview import attach_kinds, is_bill
+from budgetbuddy.snapshot import load
 
 # Which ignored columns each finding type sets (§8, §6.4); Untracked sets
 # either the description or the book account.
@@ -34,13 +53,73 @@ AMOUNT_MAX_CENTS = int(MONEY_MAX * 100)
 
 
 def validate_loaded(conn: sqlite3.Connection) -> None:
+    """Refuse loaded export data that breaks a stored invariant (shell).
+
+    Args:
+        conn: the private in-memory database the export was loaded into.
+
+    Raises:
+        ValidationError: the first rule broken, checked in a fixed order
+            (types, then each entity in id order, then months, then ignored rows).
+
+    The rules themselves are the pure ``check_*`` functions; this only reads
+    the rows for them. Entity fields go through ``Store.validate_entity_fields``,
+    which looks up linked accounts in ``conn``.
+    """
     store = Store(conn)
-    types = store.types()
+    by_id = check_types(tuple(store.types()))
+    guids: set[str] = set()
+    snap = load(store)
+    for ent in store.entities():
+        t = by_id.get(ent.type_id)
+        if t is None:
+            raise ValidationError("Unknown type.")
+        _validate_entity_row(store, ent, t)
+        if t.kind in ACCOUNT_KINDS and ent.gnucash_account:
+            if ent.gnucash_account in guids:
+                raise ValidationError("Another account already uses that book account.")
+            guids.add(ent.gnucash_account)
+        history = tuple(
+            (r[0], r[1])
+            for r in conn.execute("SELECT effective_month, amount FROM amount_history WHERE entity_id = ?", (ent.id,))
+        )
+        check_amounts(ent.name, t.kind, ent.start_month, history)
+        paid = tuple(r[0] for r in conn.execute("SELECT paid FROM month_entries WHERE entity_id = ?", (ent.id,)))
+        # Card charges (expenses paid from a card) are not bills (§8).
+        check_entries(is_bill(attach_kinds(snap, ent)), paid)
+    check_months(
+        tuple(
+            (table, col, r[0])
+            for table, col in (("amount_history", "effective_month"), ("month_entries", "month"))
+            for r in conn.execute(f"SELECT {col} FROM {table}")
+        )
+    )
+    check_ignored(
+        tuple(
+            dict(r)
+            for r in conn.execute("SELECT finding_type, entity_id, description, book_account, month FROM ignored")
+        )
+    )
+
+
+def check_types(types: Sequence[EntityType]) -> Mapping[int, EntityType]:
+    """Refuse a type list the Types dialog couldn't have made (pure).
+
+    Args:
+        types: every type of the export, in id order.
+
+    Returns:
+        Type id -> type.
+
+    Raises:
+        ValidationError: no types, a duplicate name (case ignored), an unknown
+            kind, a wrong frequency, or a kind / frequency with no type left.
+    """
     if not types:
         raise ValidationError("Export has no types.")
-    seen_names = set()
+    seen_names: set[str] = set()
     kind_freq: dict[tuple[str, str | None], int] = {}
-    by_id = {}
+    by_id: dict[int, EntityType] = {}
     for t in types:
         key = t.name.casefold()
         if key in seen_names:
@@ -59,57 +138,53 @@ def validate_loaded(conn: sqlite3.Connection) -> None:
         for freq in freqs:
             if kind_freq.get((kind, freq), 0) < 1:
                 raise ValidationError("Can't remove the last type of this kind.")
-    guids = set()
-    for ent in store.entities():
-        t = by_id.get(ent.type_id)
-        if t is None:
-            raise ValidationError("Unknown type.")
-        _validate_entity_row(store, ent, t)
-        if t.kind in ACCOUNT_KINDS and ent.gnucash_account:
-            if ent.gnucash_account in guids:
-                raise ValidationError("Another account already uses that book account.")
-            guids.add(ent.gnucash_account)
-        if t.kind != "checking":
-            row = conn.execute(
-                """SELECT COUNT(*) FROM amount_history
-                   WHERE entity_id = ? AND effective_month <= ?""",
-                (ent.id, ent.start_month),
-            ).fetchone()
-            if row[0] < 1:
-                raise ValidationError("Every amount needs a history row at start month.")
-            nulls = conn.execute(
-                """SELECT amount FROM amount_history WHERE entity_id = ?""",
-                (ent.id,),
-            ).fetchall()
-            for (amount,) in nulls:
-                if amount is None and t.kind != "card":
-                    raise ValidationError("Only cards may have a blank payment.")
-                if amount is not None and not _valid_amount(amount):
-                    raise ValidationError(f"{ent.name}: an amount is not valid.")
-        else:
-            extra = conn.execute(
-                "SELECT 1 FROM amount_history WHERE entity_id = ? LIMIT 1",
-                (ent.id,),
-            ).fetchone()
-            if extra:
-                raise ValidationError("Checking entities have no amount history.")
-        entries = conn.execute(
-            "SELECT paid FROM month_entries WHERE entity_id = ?",
-            (ent.id,),
-        ).fetchall()
-        # Card charges (expenses paid from a card) are not bills (§8).
-        bill = is_bill(attach_kinds(store, ent))
-        for (paid,) in entries:
-            if not bill:
-                if paid is not None:
-                    raise ValidationError("Non-bills cannot have Paid/Due.")
-            elif paid not in (0, 1):
-                raise ValidationError("Bills must be Due or Paid.")
-    _validate_months(conn)
-    _validate_ignored(conn)
+    return MappingProxyType(by_id)
 
 
-def _validate_entity_row(store: Store, ent: Any, type_row: Any) -> None:
+def check_amounts(name: str, kind: str, start_month: str, history: Sequence[tuple[str, Any]]) -> None:
+    """Refuse an entity's amount history that breaks §4.0d (pure).
+
+    Args:
+        name: the entity's name, for the message.
+        kind: its kind; checking has no amounts, only cards may have a blank one.
+        start_month: its start month; an amount must be in effect by then.
+        history: its ``amount_history`` rows as (effective month, amount).
+
+    Raises:
+        ValidationError: naming the first rule broken.
+    """
+    if kind == "checking":
+        if history:
+            raise ValidationError("Checking entities have no amount history.")
+        return
+    if not any(month <= start_month for month, _amount in history):
+        raise ValidationError("Every amount needs a history row at start month.")
+    for _month, amount in history:
+        if amount is None and kind != "card":
+            raise ValidationError("Only cards may have a blank payment.")
+        if amount is not None and not _valid_amount(amount):
+            raise ValidationError(f"{name}: an amount is not valid.")
+
+
+def check_entries(bill: bool, paid: Sequence[Any]) -> None:
+    """Refuse Paid/Due values that don't fit the entity (pure).
+
+    Args:
+        bill: whether the entity is a bill (has a Paid / Due status).
+        paid: the ``paid`` value of each of its month entries.
+
+    Raises:
+        ValidationError: a non-bill has a status, or a bill's status isn't 0 or 1.
+    """
+    for value in paid:
+        if not bill:
+            if value is not None:
+                raise ValidationError("Non-bills cannot have Paid/Due.")
+        elif value not in (0, 1):
+            raise ValidationError("Bills must be Due or Paid.")
+
+
+def _validate_entity_row(store: Store, ent: Entity, type_row: EntityType) -> None:
     """Refuse a stored entity that the Edit dialog would refuse (§4.0d).
 
     store: the in-memory import database.
@@ -137,28 +212,33 @@ def _valid_amount(amount: Any) -> bool:
     return type(amount) is int and 0 <= amount <= AMOUNT_MAX_CENTS
 
 
-def _validate_months(conn: sqlite3.Connection) -> None:
-    """Refuse an amount or month entry whose month isn't a valid ``YYYY-MM``.
+def check_months(rows: Sequence[tuple[str, str, Any]]) -> None:
+    """Refuse an amount or month entry whose month isn't a valid ``YYYY-MM`` (pure).
 
-    conn: the in-memory import database.
+    Args:
+        rows: (table, column, stored month) for every amount and month entry.
+
+    Raises:
+        ValidationError: naming the table and column of the first bad month.
     """
-    for table, col in (("amount_history", "effective_month"), ("month_entries", "month")):
-        for (month,) in conn.execute(f"SELECT {col} FROM {table}"):
-            try:
-                parse_month(month)
-            except ValidationError as exc:
-                raise ValidationError(f"{table}.{col}: {exc}") from exc
+    for table, col, month in rows:
+        try:
+            parse_month(month)
+        except ValidationError as exc:
+            raise ValidationError(f"{table}.{col}: {exc}") from exc
 
 
-def _validate_ignored(conn: sqlite3.Connection) -> None:
-    """Refuse ignored rows that don't fit their finding type's scope (§8).
+def check_ignored(rows: Sequence[Mapping[str, Any]]) -> None:
+    """Refuse ignored rows that don't fit their finding type's scope (§8) (pure).
 
-    conn: the in-memory import database.
+    Args:
+        rows: every ``ignored`` row (finding_type plus the IGNORE_COLUMNS), in stored order.
+
+    Raises:
+        ValidationError: an unknown finding type, wrong columns set, a bad
+            description, book account or month, or a duplicate row.
     """
     seen: set[tuple[Any, ...]] = set()
-    rows = conn.execute(
-        "SELECT finding_type, entity_id, description, book_account, month FROM ignored"
-    ).fetchall()
     for row in rows:
         ftype = row["finding_type"]
         scopes = IGNORE_SCOPES.get(ftype)
@@ -228,12 +308,30 @@ def _table_columns(conn: sqlite3.Connection) -> dict[str, frozenset[str]]:
 
 
 def load_validated_export(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
+    """Validate ``data`` and replace everything in ``conn`` with it (shell).
+
+    Args:
+        conn: the database to replace.
+        data: the parsed export.
+    """
     migrated = validated_dump(data)
     load_app_data_into(conn, migrated)
     conn.commit()
 
 
 def validated_dump(data: dict[str, Any]) -> dict[str, Any]:
+    """Return the export as current-schema app data, or refuse it.
+
+    Args:
+        data: the parsed export JSON; it is not changed.
+
+    Returns:
+        A new dict in ``dump_app_data`` form, migrated to this version's schema.
+
+    Raises:
+        ValidationError: the export isn't valid app data.
+        BudgetError: the export is from a newer version.
+    """
     from budgetbuddy.db import dump_app_data
 
     memory = sqlite3.connect(":memory:")
@@ -263,13 +361,14 @@ def validated_dump(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def create_new_db_on(conn: sqlite3.Connection) -> None:
+    """Give the empty database ``conn`` this version's schema and default rows."""
     from budgetbuddy.db import _apply_schema
 
     _apply_schema(conn)
     conn.commit()
 
 
-def empty_dump() -> dict:
+def empty_dump() -> dict[str, Any]:
     """App data of a brand-new database (used by Reset all data)."""
     from budgetbuddy.db import dump_app_data
 

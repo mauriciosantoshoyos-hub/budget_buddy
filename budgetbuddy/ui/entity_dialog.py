@@ -463,8 +463,9 @@ def entity_dialog(
     if kind == "card":
         money_entry("Limit", "card_limit", val("card_limit"), hint="optional", tip="Credit limit; warns in Projections when over.")
         from budgetbuddy.monthview import card_charges_total
+        from budgetbuddy.snapshot import load
 
-        auto = card_charges_total(store, entity.id, month) if entity else 0
+        auto = card_charges_total(load(store), entity.id, month) if entity else 0
         pay_var = money_entry(
             "Payment",
             "amount",

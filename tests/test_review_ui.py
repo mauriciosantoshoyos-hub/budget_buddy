@@ -16,8 +16,8 @@ from budgetbuddy.sheet_import import (
     _day,
     amount_problem,
     apply_plan,
-    build_plan,
     parse_sheet,
+    plan_from_file,
     read_ods,
     year_from_name,
 )
@@ -136,7 +136,7 @@ class SheetImportReviewTests(_Env):
         rows = _row(HEAD) + _row(["Coffee", 5, "Bank", "Paid", "Food", 3, ""], repeat=2)
         _raw_ods(path, "January", rows)
         self.assertEqual(len(read_ods(path)["January"]), 3)
-        apply_plan(self.store, build_plan(path))
+        apply_plan(self.store, plan_from_file(path, self.store))
         names = sorted(e.name for e in self.store.entities() if e.kind == "expense")
         self.assertEqual(names, ["Coffee", "Coffee 2"])
 
@@ -148,7 +148,7 @@ class SheetImportReviewTests(_Env):
         self.assertTrue(skipped[0].startswith("Refund: "))
         path = Path(self.tmp.name) / "2026_b.ods"
         _ods(path, {"January": _month(80, extra=[["Refund", -20, "Bank", "", "", 1, ""]])})
-        plan = build_plan(path)
+        plan = plan_from_file(path, self.store)
         self.assertEqual(plan.skipped, ("January: Refund: -$20.00 is negative (amounts are $0 or more)",))
         apply_plan(self.store, plan)
         self.assertNotIn("Refund", self.by_name())
@@ -156,7 +156,7 @@ class SheetImportReviewTests(_Env):
     def test_card_named_only_in_pay_from_is_not_also_checking(self):
         path = Path(self.tmp.name) / "2026_b.ods"
         _ods(path, {"January": _month(80, extra=[["Netflix", 15, "Visa CC", "", "Media", 9, ""]])})
-        apply_plan(self.store, build_plan(path))
+        apply_plan(self.store, plan_from_file(path, self.store))
         e = self.by_name()
         self.assertEqual([x.kind for x in self.store.entities() if x.name == "Visa CC"], ["card"])
         self.assertEqual(e["Netflix"].pay_from, e["Visa CC"].id)
@@ -170,7 +170,7 @@ class SheetImportReviewTests(_Env):
             "March": _month(80, extra=[["Car", 300, "Bank", "Due", "Debt", 4, "6%"]]),
             "April": _month(80, extra=[loan]),  # paid off: ends in March
         })
-        apply_plan(self.store, build_plan(path))
+        apply_plan(self.store, plan_from_file(path, self.store))
         cars = [x for x in self.store.entities() if x.name.startswith("Car")]
         self.assertEqual(len(cars), 1)
         car = cars[0]
@@ -182,8 +182,8 @@ class SheetImportReviewTests(_Env):
         path = Path(self.tmp.name) / "budget.ods"
         _ods(path, {"March": _month(80)})
         with self.assertRaises(ValidationError):
-            build_plan(path)
-        self.assertEqual(build_plan(path, 2031).first, "2031-03")
+            plan_from_file(path, self.store)
+        self.assertEqual(plan_from_file(path, self.store, 2031).first, "2031-03")
 
     def test_date_typed_due_date_gives_its_day(self):
         path = Path(self.tmp.name) / "2026_b.ods"
@@ -192,13 +192,13 @@ class SheetImportReviewTests(_Env):
         row = ("<table:table-row>" + "".join(_cell(v) for v in ["Water", 40, "Bank", "Due", "Utilities"])
                + date_cell + "</table:table-row>")
         _raw_ods(path, "January", _row(HEAD) + row)
-        apply_plan(self.store, build_plan(path))
+        apply_plan(self.store, plan_from_file(path, self.store))
         self.assertEqual(self.by_name()["Water"].due_day, 17)
 
     def test_failed_apply_keeps_nothing(self):
         path = Path(self.tmp.name) / "2026_b.ods"
         _ods(path, {"January": _month(80)})
-        plan = build_plan(path)
+        plan = plan_from_file(path, self.store)
         real = self.store.add_entity
         calls = []
 

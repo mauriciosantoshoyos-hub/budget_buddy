@@ -9,6 +9,7 @@ from budgetbuddy import inline
 from budgetbuddy.db import create_new_db
 from budgetbuddy.errors import ValidationError
 from budgetbuddy.model import Store, overlap_warning, shown_together
+from budgetbuddy.snapshot import load
 from tests.test_gui import _has_display
 
 
@@ -99,7 +100,7 @@ class InlineSaveTests(unittest.TestCase):
     def test_card_blank_on_auto_is_unchanged_typed_overrides_blank_resets(self):
         before = [tuple(r) for r in _history_rows(self.store, self.card.id)]
         self.assertEqual(before, [("2026-01", None)])  # a new card starts on Auto
-        start = inline.start_editor(self.store, self.store.entity(self.card.id), "amount", "2026-03")
+        start = inline.start_editor(load(self.store), self.store.entity(self.card.id), "amount", "2026-03")
         self.assertEqual((start.text, start.hint), ("", "auto $40.00"))
         res, _ = self.save(self.card, "amount", "")
         self.assertFalse(res.changed)
@@ -108,7 +109,7 @@ class InlineSaveTests(unittest.TestCase):
         res, _ = self.save(self.card, "amount", "40")
         self.assertTrue(res.changed)
         self.assertEqual(self.store.amount_in_effect(self.card.id, "2026-03"), 4000)
-        self.assertEqual(inline.start_editor(self.store, self.store.entity(self.card.id), "amount", "2026-04").text, "$40.00")
+        self.assertEqual(inline.start_editor(load(self.store), self.store.entity(self.card.id), "amount", "2026-04").text, "$40.00")
         res, _ = self.save(self.card, "amount", "", month="2026-05")
         self.assertTrue(res.changed)
         self.assertEqual([tuple(r) for r in _history_rows(self.store, self.card.id)],
@@ -176,7 +177,7 @@ class InlineSaveTests(unittest.TestCase):
 
     def test_pay_choices_and_card_switch_asks(self):
         rent = self.store.entity(self.rent.id)
-        labels = [lbl for _i, lbl in inline.pay_choices(self.store, rent, "2026-03")]
+        labels = [lbl for _i, lbl in inline.pay_choices(load(self.store), rent, "2026-03")]
         self.assertEqual(labels, ["Ally", "Amex (credit card)", "Main Bank"])
         with self.assertRaises(ValidationError):
             self.save(self.rent, "pay", "Nope")
@@ -186,7 +187,7 @@ class InlineSaveTests(unittest.TestCase):
         self.assertEqual((res.changed, asked), (True, [True]))
         self.assertEqual(self.store.entity(self.rent.id).pay_from, self.card.id)
         loan = self.store.entity(self.loan.id)
-        self.assertEqual([lbl for _i, lbl in inline.pay_choices(self.store, loan, "2026-03")], ["Ally", "Main Bank"])
+        self.assertEqual([lbl for _i, lbl in inline.pay_choices(load(self.store), loan, "2026-03")], ["Ally", "Main Bank"])
 
     def test_category(self):
         res, _ = self.save(self.rent, "detail", " Home ")
@@ -201,7 +202,7 @@ class InlineSaveTests(unittest.TestCase):
         from budgetbuddy.monthview import build_month
 
         self.save(self.gym, "name", "Rent")
-        rows = [r for rs in build_month(self.store, "2026-03")["rows"].values() for r in rs]
+        rows = [r for rs in build_month(load(self.store), "2026-03").rows.values() for r in rs]
         marked = {r.entity.id: r.overlap_with for r in rows if r.overlap}
         self.assertEqual(set(marked), {self.rent.id, self.gym.id})
         self.assertIn("Rent (Monthly Expense, from 2026-01)", marked[self.rent.id][0])

@@ -421,7 +421,7 @@ class MainWindow:
         self._data_replaced()
 
     def _import_sheet(self) -> None:
-        from budgetbuddy.sheet_import import apply_plan, build_plan, year_from_name
+        from budgetbuddy.sheet_import import apply_plan, plan_from_file, year_from_name
 
         path = filedialog.askopenfilename(
             parent=self.root,
@@ -437,7 +437,7 @@ class MainWindow:
             if year is None:
                 return
         try:
-            plan = build_plan(path, year)
+            plan = plan_from_file(path, self.store, year)
         except BudgetError as exc:
             messagebox.showerror(APP_NAME, str(exc), parent=self.root)
             return

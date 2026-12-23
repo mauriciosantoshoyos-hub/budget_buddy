@@ -9,7 +9,7 @@ small (hundreds of rows), so a whole-table snapshot is cheap and restores
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -63,7 +63,7 @@ class UndoStack:
         self.push(lambda: restore(conn, snap))
 
     @contextmanager
-    def action(self, conn: sqlite3.Connection):
+    def action(self, conn: sqlite3.Connection) -> Iterator[None]:
         """Record one undo step around a block that changes data.
 
         The step is pushed only when the block finishes without raising and

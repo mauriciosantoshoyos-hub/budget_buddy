@@ -7,15 +7,26 @@ import unittest
 from datetime import date
 from pathlib import Path
 
-from budgetbuddy.audit import run_audit
+from budgetbuddy.audit import run_audit_from
 from budgetbuddy.bookpick import book_currency
 from budgetbuddy.db import create_new_db
-from budgetbuddy.detect import Candidate, detect_recurring, rule_text, tolerance_cents
+from budgetbuddy.detect import (
+    Candidate,
+    detect_recurring_from,
+    rule_text,
+    tolerance_cents,
+)
 from budgetbuddy.errors import BookError, ValidationError
 from budgetbuddy.gnucash import Book, local_date
 from budgetbuddy.model import Store
 from budgetbuddy.paychecks import Plan, describe
-from budgetbuddy.wizard import candidate_fields, debt_defaults, import_recurring
+from budgetbuddy.snapshot import load
+from budgetbuddy.wizard import (
+    candidate_fields,
+    debt_defaults,
+    import_recurring,
+    load_wizard_book,
+)
 from tests.test_audit import _BookWriter
 from tests.test_gui import _has_display, _walk
 
@@ -67,8 +78,8 @@ class AuditReviewTests(_Base):
                                      "amount": "600", "due_day": "5", "due_month": "6", "pay_from": chk.id,
                                      "gnucash_account": "ins"})
         book = self.book()
-        self.assertNotIn("missing", self.types(run_audit(self.store, "2026-03", book), ins.id))
-        self.assertIn("missing", self.types(run_audit(self.store, "2026-06", book), ins.id))
+        self.assertNotIn("missing", self.types(run_audit_from(self.store, "2026-03", book), ins.id))
+        self.assertIn("missing", self.types(run_audit_from(self.store, "2026-06", book), ins.id))
 
     def test_card_stale_window_is_stale_months(self):
         chk = self.checking()
@@ -80,7 +91,7 @@ class AuditReviewTests(_Base):
                                       "amount": "300"})
         book = self.book()
         # Stale window 3 months (May–Jul): no payment, so Stale (a card is never yearly).
-        self.assertIn("stale", self.types(run_audit(self.store, "2026-07", book), visa.id))
+        self.assertIn("stale", self.types(run_audit_from(self.store, "2026-07", book), visa.id))
 
     def test_long_stale_window_reads_far_enough_back(self):
         self.store.update_settings(stale_months=18)
@@ -90,7 +101,7 @@ class AuditReviewTests(_Base):
                                      "amount": "40", "due_day": "3", "pay_from": chk.id, "gnucash_account": "gym"})
         book = self.book()
         # Feb 2025 is 16 months before Jun 2026: inside the 18-month Stale window.
-        self.assertNotIn("stale", self.types(run_audit(self.store, "2026-06", book), gym.id))
+        self.assertNotIn("stale", self.types(run_audit_from(self.store, "2026-06", book), gym.id))
 
     def test_tolerance_rounds_half_up(self):
         self.assertEqual(tolerance_cents(10005, "10", 0), 1001)  # 1000.5 → 1001, not truncated to 1000
@@ -100,7 +111,7 @@ class AuditReviewTests(_Base):
                                      "amount": "100.05", "due_day": "3", "pay_from": chk.id, "gnucash_account": "gym"})
         self.conn.execute("INSERT INTO rules (entity_id, description_contains, tolerance_pct, tolerance_abs) "
                           "VALUES (?, '', '10', 0)", (gym.id,))
-        self.assertNotIn("amount_drift", self.types(run_audit(self.store, "2026-03", self.book()), gym.id))
+        self.assertNotIn("amount_drift", self.types(run_audit_from(self.store, "2026-03", self.book()), gym.id))
 
     def test_audit_and_detection_at_year_limits(self):
         chk = self.checking("1900-01")
@@ -108,16 +119,16 @@ class AuditReviewTests(_Base):
                                "amount": "40", "due_day": "3", "pay_from": chk.id, "gnucash_account": "gym"})
         book = self.book()
         for month in ("1900-01", "2998-12", "2999-12"):
-            run_audit(self.store, month, book)  # must not raise
-        self.assertEqual(detect_recurring(self.store, book, "1900-01"), [])
+            run_audit_from(self.store, month, book)  # must not raise
+        self.assertEqual(detect_recurring_from(self.store, book, "1900-01"), ())
 
 
 class DetectionReviewTests(_Base):
     def test_loan_payment_with_interest_is_not_untracked(self):
         for m in ("2026-01", "2026-02", "2026-03"):
             self.w.tx(f"{m}-05", "CAR LOAN", ("bank", -50000), ("loan", 45000), ("interest", 5000))
-        found = detect_recurring(self.store, self.book(), "2026-03")
-        self.assertEqual(found, [])
+        found = detect_recurring_from(self.store, self.book(), "2026-03")
+        self.assertEqual(found, ())
 
     def test_rule_only_entity_tracks_its_group(self):
         chk = self.checking()
@@ -125,7 +136,7 @@ class DetectionReviewTests(_Base):
             self.w.tx(f"{m}-15", "ACME PAYROLL", ("bank", 200000), ("salary", -200000))
         self.store.add_entity({"type_id": self.t["Monthly Income"], "name": "Paycheck", "start_month": "2026-01",
                                "amount": "2000", "deposit_day": "15", "deposit_to": chk.id, "rule_text": "payroll"})
-        self.assertEqual(detect_recurring(self.store, self.book(), "2026-03"), [])
+        self.assertEqual(detect_recurring_from(self.store, self.book(), "2026-03"), ())
 
     def test_link_broken_entity_does_not_track(self):
         chk = self.checking()
@@ -135,7 +146,7 @@ class DetectionReviewTests(_Base):
         self.store.add_entity({"type_id": self.t["Monthly Income"], "name": "Odd", "start_month": "2026-01",
                                "amount": "15.99", "deposit_day": "10", "deposit_to": chk.id,
                                "gnucash_account": "food"})
-        names = [c.name for c in detect_recurring(self.store, self.book(), "2026-03")]
+        names = [c.name for c in detect_recurring_from(self.store, self.book(), "2026-03")]
         self.assertEqual(names, ["Netflix"])
 
     def test_description_groups_use_tolerance_and_25_35_day_gaps(self):
@@ -143,7 +154,7 @@ class DetectionReviewTests(_Base):
             self.w.tx(day, "CITY UTILITY", ("bank", -cents), ("power", cents))
         for day in ("2026-01-01", "2026-01-23", "2026-02-14", "2026-03-08"):  # 22-day gaps
             self.w.tx(day, "GYM CLASS", ("bank", -4000), ("gym", 4000))
-        self.assertEqual(detect_recurring(self.store, self.book(), "2026-03"), [])
+        self.assertEqual(detect_recurring_from(self.store, self.book(), "2026-03"), ())
 
 
 class WizardReviewTests(_Base):
@@ -154,7 +165,7 @@ class WizardReviewTests(_Base):
     def test_rule_text_drops_reference_numbers(self):
         self.assertEqual(rule_text("COMCAST 12345678 CABLE BILL"), "CABLE BILL")
         self.assertEqual(rule_text("Netflix"), "Netflix")
-        self.assertEqual(candidate_fields(self.store, "2026-03", self._cand())["rule_text"], "COMCAST")
+        self.assertEqual(candidate_fields(load(self.store), "2026-03", self._cand())["rule_text"], "COMCAST")
 
     def test_new_rule_matches_next_months_payment(self):
         chk = self.checking()
@@ -162,17 +173,17 @@ class WizardReviewTests(_Base):
             self.w.tx(f"{m}-03", f"COMCAST REF {ref}", ("bank", -5000), ("power", 5000))
         self.w.tx("2026-04-03", "COMCAST REF 4444", ("bank", -5000), ("power", 5000))
         book = self.book()
-        cand = next(c for c in detect_recurring(self.store, book, "2026-03") if c.by_description)
+        cand = next(c for c in detect_recurring_from(self.store, book, "2026-03") if c.by_description)
         (ent,) = import_recurring(self.store, book, "2026-03", [cand])
         self.assertEqual(ent.pay_from, chk.id)
-        self.assertNotIn("missing", self.types(run_audit(self.store, "2026-04", book), ent.id))
+        self.assertNotIn("missing", self.types(run_audit_from(self.store, "2026-04", book), ent.id))
 
     def test_unlinked_source_needs_a_pick(self):
         chk = self.checking()
         book = self.book()
         with self.assertRaises(ValidationError):
             import_recurring(self.store, book, "2026-03", [self._cand()])
-        self.assertEqual(candidate_fields(self.store, "2026-03", self._cand())["pay_from"], None)
+        self.assertEqual(candidate_fields(load(self.store), "2026-03", self._cand())["pay_from"], None)
         (ent,) = import_recurring(self.store, book, "2026-03", [self._cand()], [chk.id])
         self.assertEqual(ent.pay_from, chk.id)
         income = Candidate(key="a:salary", kind="income", frequency="monthly", name="Pay", amount=100, day=1,
@@ -181,18 +192,18 @@ class WizardReviewTests(_Base):
             visa = self.store.add_entity({"type_id": self.t["Credit Card"], "name": "Visa", "start_month": "2026-01",
                                           "apr": "0", "due_day": "7", "pay_from": chk.id,
                                           "balance": "0", "balance_as_of": "2026-01"})
-            candidate_fields(self.store, "2026-03", income, account=visa.id)
+            candidate_fields(load(self.store), "2026-03", income, account=visa.id)
 
     def test_loan_payment_from_recurring_group_including_selected_month(self):
         for m in ("2026-01", "2026-02", "2026-03"):
             self.w.tx(f"{m}-05", "CAR LOAN", ("bank", -45000), ("loan", 40000), ("interest", 5000))
         self.w.tx("2026-02-20", "EXTRA PRINCIPAL", ("bank", -500000), ("loan", 500000))
-        d = debt_defaults(self.book(), "loan", "2026-03")
+        d = debt_defaults(load_wizard_book(self.book(), "2026-03"), "loan", "2026-03")
         self.assertEqual(d, {"due_day": 5, "pay_from_guid": "bank", "payment": 45000})
 
     def test_loan_with_one_payment_has_no_default(self):
         self.w.tx("2026-02-05", "CAR LOAN", ("bank", -45000), ("loan", 45000))
-        self.assertEqual(debt_defaults(self.book(), "loan", "2026-03"), {})
+        self.assertEqual(debt_defaults(load_wizard_book(self.book(), "2026-03"), "loan", "2026-03"), {})
 
 
 class PaycheckReviewTests(_Base):

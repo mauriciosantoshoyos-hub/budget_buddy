@@ -18,15 +18,25 @@ _PERCENT_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
 
 
 def round_cents(value: Decimal) -> int:
+    """Return ``value`` dollars as whole cents, rounded half up (half away from zero).
+
+    Args:
+        value: an amount in dollars.
+
+    Returns:
+        Cents, e.g. 0.005 -> 1 and -0.005 -> -1.
+    """
     quantized = value.quantize(CENT, rounding=ROUND_HALF_UP)
     return int((quantized * 100).to_integral_value(rounding=ROUND_HALF_UP))
 
 
 def cents_to_decimal(cents: int) -> Decimal:
+    """Return ``cents`` as an exact Decimal number of dollars."""
     return Decimal(cents) / 100
 
 
 def format_money(cents: int) -> str:
+    """Return ``cents`` as shown everywhere in the app, e.g. ``-$1,234.50``."""
     sign = "-" if cents < 0 else ""
     abs_cents = abs(cents)
     dollars, rem = divmod(abs_cents, 100)
@@ -39,6 +49,18 @@ def parse_money(
     allow_negative: bool = False,
     allow_blank: bool = False,
 ) -> int | None:
+    """Parse a typed dollar amount into cents (§4.0d).
+
+    Args:
+        text: what was typed: an optional ``-`` and ``$``, digits with optional
+            thousands commas, and at most 2 decimals.
+        allow_negative: accept a leading ``-`` (balances); otherwise it is refused.
+        allow_blank: return None for blank text instead of refusing it.
+
+    Returns:
+        Cents (exact: no rounding happens at 2 decimals), or None for allowed blank
+        text. Raises ValidationError with the user-facing message when refused.
+    """
     if text is None:
         raise ValidationError("Enter an amount.")
     raw = str(text).strip()
@@ -82,6 +104,14 @@ def _plain_decimal(raw: str, message: str) -> Decimal:
 
 
 def parse_apr(text: str) -> str:
+    """Validate a typed APR: 0–100 with at most 3 decimals, an optional trailing ``%``.
+
+    Args:
+        text: what was typed.
+
+    Returns:
+        The number as stored, e.g. "7.5". Raises ValidationError when refused.
+    """
     raw = str(text).strip()
     if raw.endswith("%"):
         raw = raw[:-1].strip()
@@ -95,6 +125,15 @@ def parse_apr(text: str) -> str:
 
 
 def parse_pct(text: str, *, max_decimals: int = 2) -> str:
+    """Validate a typed percent (e.g. a match tolerance): 0–100, an optional trailing ``%``.
+
+    Args:
+        text: what was typed.
+        max_decimals: the most decimals accepted.
+
+    Returns:
+        The number as stored. Raises ValidationError when refused.
+    """
     raw = str(text).strip()
     if raw.endswith("%"):
         raw = raw[:-1].strip()
@@ -108,6 +147,15 @@ def parse_pct(text: str, *, max_decimals: int = 2) -> str:
 
 
 def interest_cents(balance_cents: int, apr_percent: str) -> int:
+    """Return one month's interest on a balance: ``B × (APR / 100) / 12``, half up to the cent.
+
+    Args:
+        balance_cents: the balance owed, in cents; ≤ 0 owes no interest.
+        apr_percent: the APR in percent, as stored (e.g. "21.37").
+
+    Returns:
+        Cents of interest for the month.
+    """
     if balance_cents <= 0:
         return 0
     apr = Decimal(apr_percent) / Decimal(100)

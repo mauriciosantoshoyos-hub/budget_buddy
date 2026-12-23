@@ -8,7 +8,7 @@ from pathlib import Path
 
 from budgetbuddy.audit import (
     ignore_finding,
-    run_audit,
+    run_audit_from,
     sync_balance,
     unignore_finding,
     update_amount,
@@ -121,7 +121,7 @@ class AuditTests(unittest.TestCase):
                           "amount": "10", "due_day": "3", "pay_from": self.chk.id})
 
     def audit(self, month="2026-03"):
-        return run_audit(self.store, month, self.book)
+        return run_audit_from(self.store, month, self.book)
 
     def by(self, result, ftype):
         return [f for f in result.findings if f.finding_type == ftype]
@@ -223,7 +223,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(self.store.entity(self.chk.id).target_month, "2026-03")
 
     def test_no_book_or_card_on_auto(self):
-        self.assertEqual(run_audit(self.store, "2026-03", None).findings, [])
+        self.assertEqual(run_audit_from(self.store, "2026-03", None).findings, ())
         self.store.update_entity(self.visa.id, {"amount": None, "reset_to_auto": True}, selected_month="2026-01")
         # Card on Auto with no charges recorded in the app => $0 => skipped.
         self.assertNotIn(self.visa.id, {f.entity_id for f in self.audit().findings

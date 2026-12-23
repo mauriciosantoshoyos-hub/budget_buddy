@@ -606,11 +606,19 @@ budget/
   db.py            # schema, migrations, backups, lock, quick_check
   model.py         # kinds, entity dataclasses, load/save, validation
   undo.py          # action stack (§5.2)
-  prefs.py         # prefs.json (UI prefs)
-  gnucash.py       # read-only book access, matching, recurring detection
-  audit.py         # audit checks
+  prefs.py         # prefs.json (UI prefs): pure cleaning, thin file read/write
+  gnucash.py       # read-only book access; frozen book snapshot (BookData) for one date window
+  detect.py        # recurring detection, step-1 loan detection (pure: works on snapshots)
+  audit.py         # audit checks and matching (pure: works on snapshots), thin action writes
+  wizard.py        # GnuCash import wizard: pure facts and plans, thin writes
+  bookpick.py      # Book account picker choices (pure on the book's accounts)
   snapshot.py      # frozen read-only copy of the database (BudgetData) for the pure core
   projection.py    # simulation, payoff (pure: works on a snapshot)
+  monthview.py     # Month tab rows and totals (pure: works on a snapshot)
+  inline.py        # Month tab inline edits: pure checks and plan, thin save shell
+  paychecks.py     # Bi-weekly paychecks (§5.2b): pure row plan, one all-or-nothing write
+  sheet_import.py  # budget spreadsheet import: pure .ods parse and plan, thin write
+  importdata.py    # JSON import checks (pure), run on a private in-memory copy
   ui/
     main.py        # window, treeview, tabs
     dialogs.py     # add/edit entity, notes, what-if, types, wizard
