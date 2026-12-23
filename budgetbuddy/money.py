@@ -12,6 +12,9 @@ MONEY_MAX = Decimal("999999999.99")
 _MONEY_RE = re.compile(
     r"^\s*(-)?\s*\$?\s*([0-9]{1,3}(?:,[0-9]{3})*|[0-9]+)(?:\.([0-9]+))?\s*$"
 )
+# Plain decimal only: Decimal() alone would also take "nan", "inf", "1e1",
+# signs and underscores, which either crash comparisons or store as "1E+1".
+_PERCENT_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
 
 
 def round_cents(value: Decimal) -> int:
@@ -63,14 +66,26 @@ def parse_money(
     return round_cents(value)
 
 
+def _plain_decimal(raw: str, message: str) -> Decimal:
+    """Parse a non-negative plain decimal (digits and one optional point).
+
+    raw: the text, already stripped of spaces and a trailing ``%``.
+    message: the ValidationError text used when ``raw`` is not such a number.
+    Returns the finite Decimal value.
+    """
+    if not _PERCENT_RE.fullmatch(raw):
+        raise ValidationError(message)
+    try:
+        return Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValidationError(message) from exc
+
+
 def parse_apr(text: str) -> str:
     raw = str(text).strip()
     if raw.endswith("%"):
         raw = raw[:-1].strip()
-    try:
-        value = Decimal(raw)
-    except InvalidOperation as exc:
-        raise ValidationError("APR must be 0–100% with at most 3 decimals.") from exc
+    value = _plain_decimal(raw, "APR must be 0–100% with at most 3 decimals.")
     if value < 0 or value > 100:
         raise ValidationError("APR must be 0–100% with at most 3 decimals.")
     exp = value.as_tuple().exponent
@@ -83,10 +98,7 @@ def parse_pct(text: str, *, max_decimals: int = 2) -> str:
     raw = str(text).strip()
     if raw.endswith("%"):
         raw = raw[:-1].strip()
-    try:
-        value = Decimal(raw)
-    except InvalidOperation as exc:
-        raise ValidationError("Percent must be 0–100 with at most 2 decimals.") from exc
+    value = _plain_decimal(raw, "Percent must be 0–100 with at most 2 decimals.")
     if value < 0 or value > 100:
         raise ValidationError("Percent must be 0–100 with at most 2 decimals.")
     exp = value.as_tuple().exponent

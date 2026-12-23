@@ -473,31 +473,28 @@ class Store:
 
     def add_entity(self, fields: dict[str, Any]) -> Entity:
         type_row = self.type_by_id(int(fields["type_id"]))
+        # Validate everything (fields, amount, rule) before the first write,
+        # so a refused save leaves nothing behind for a later commit.
         cleaned = self.validate_entity_fields(fields, type_row=type_row)
-        cols = list(cleaned.keys())
-        cur = self.conn.execute(
-            f"INSERT INTO entities ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
-            [cleaned[c] for c in cols],
-        )
-        entity_id = cur.lastrowid
-        if entity_id is None:
-            raise ValidationError("Could not save entity.")
-        if type_row.kind in ("expense", "income", "loan", "card"):
-            amount = fields.get("amount")
-            if type_row.kind == "card" and amount in (None, ""):
-                self.set_amount(entity_id, cleaned["start_month"], None, always_write=True)
-            else:
-                if type_row.kind == "loan" and amount in (None, ""):
-                    raise ValidationError("Payment is required.")
-                if type_row.kind in ("expense", "income") and amount in (None, ""):
-                    raise ValidationError("Amount is required.")
-                if isinstance(amount, int):
-                    cents = amount
-                else:
-                    cents = parse_money(str(amount), allow_negative=False)
+        has_amount = type_row.kind in ("expense", "income", "loan", "card")
+        cents = _first_amount(type_row.kind, fields.get("amount")) if has_amount else None
+        rule = _rule_change(fields, type_row.kind, cleaned.get("gnucash_account"))
+        try:
+            cols = list(cleaned.keys())
+            cur = self.conn.execute(
+                f"INSERT INTO entities ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                [cleaned[c] for c in cols],
+            )
+            entity_id = cur.lastrowid
+            if entity_id is None:
+                raise ValidationError("Could not save entity.")
+            if has_amount:
                 self.set_amount(entity_id, cleaned["start_month"], cents, always_write=True)
-        self._save_rule(entity_id, fields, type_row.kind, cleaned.get("gnucash_account"))
-        self.conn.commit()
+            self._write_rule(entity_id, rule)
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return self.entity(entity_id)
 
     def update_entity(self, entity_id: int, fields: dict[str, Any], *, selected_month: str) -> Entity:
@@ -510,8 +507,34 @@ class Store:
         type_row = self.type_by_id(type_id)
         if type_row.kind != existing.kind:
             raise ValidationError("Type can only change within the same kind.")
+        # Validate everything before the first write (see add_entity).
+        parse_month(selected_month)
         cleaned = self.validate_entity_fields(fields, type_row=type_row)
         self._check_dependents(existing, cleaned)
+        amount_edit = (
+            _amount_edit(existing.kind, fields)
+            if existing.kind in ("expense", "income", "loan", "card") and "amount" in fields
+            else _NO_AMOUNT_EDIT
+        )
+        rule = _rule_change(fields, type_row.kind, cleaned.get("gnucash_account"))
+        try:
+            self._write_update(entity_id, existing, cleaned, amount_edit, rule, selected_month)
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return self.entity(entity_id)
+
+    def _write_update(
+        self,
+        entity_id: int,
+        existing: Entity,
+        cleaned: dict[str, Any],
+        amount_edit: Any,
+        rule: Any,
+        selected_month: str,
+    ) -> None:
+        """The writes of an already-validated update_entity (no commit)."""
         assignments = ", ".join(f"{c} = ?" for c in cleaned)
         self.conn.execute(
             f"UPDATE entities SET {assignments} WHERE id = ?",
@@ -530,24 +553,11 @@ class Store:
                        WHERE entity_id = ? AND effective_month = ?""",
                     (new_start, entity_id, earliest[0]),
                 )
-        if existing.kind in ("expense", "income", "loan", "card") and "amount" in fields:
-            amount = fields.get("amount")
-            if existing.kind == "card" and amount in (None, ""):
-                if fields.get("reset_to_auto"):
-                    self.set_amount(entity_id, selected_month, None)
-            else:
-                if isinstance(amount, int):
-                    cents = amount
-                elif amount in (None, ""):
-                    raise ValidationError("Amount is required.")
-                else:
-                    cents = parse_money(str(amount), allow_negative=False)
-                self.set_amount(entity_id, selected_month, cents)
-        self._save_rule(entity_id, fields, type_row.kind, cleaned.get("gnucash_account"))
+        if amount_edit is not _NO_AMOUNT_EDIT:
+            self.set_amount(entity_id, selected_month, amount_edit)
+        self._write_rule(entity_id, rule)
         if existing.kind == "expense":
             self._bill_status_follows_pay_from(entity_id, existing.pay_from, cleaned["pay_from"])
-        self.conn.commit()
-        return self.entity(entity_id)
 
     def _bill_status_follows_pay_from(
         self, entity_id: int, old_pay: int | None, new_pay: int | None, *, from_month: str | None = None
@@ -682,6 +692,11 @@ class Store:
         for key in ("name", "notes", "category", "gnucash_account", "deposit_to"):
             if key in fields:
                 old[key] = fields[key]
+        # A type change that keeps the frequency doesn't fork (§4.0c: only
+        # monthly <-> yearly does), so it applies everywhere, old entity too.
+        if new_type.frequency == old_type.frequency:
+            old["type_id"] = new_type.id
+            old_type = new_type
         if (
             "pay_from" in fields
             and _kind_of_id(self, existing.pay_from) == "checking"
@@ -901,32 +916,20 @@ class Store:
         kind: str,
         gnucash_account: str | None,
     ) -> None:
-        text = fields.get("rule_text")
-        if text is None and "tolerance_pct_override" not in fields and "tolerance_abs_override" not in fields:
+        self._write_rule(entity_id, _rule_change(fields, kind, gnucash_account))
+
+    def _write_rule(self, entity_id: int, change: Any) -> None:
+        """Apply a change from ``_rule_change`` to ``entity_id``'s rule (no commit).
+
+        entity_id: the entity whose rule changes.
+        change: None (leave the rule), _DELETE_RULE, or a
+            (description_contains, tolerance_pct, tolerance_abs) tuple to store.
+        """
+        if change is None:
             return
-        if kind == "checking" and (
-            (text or "").strip()
-            or fields.get("tolerance_pct_override") not in (None, "")
-            or fields.get("tolerance_abs_override") not in (None, "")
-        ):
-            raise ValidationError("Checking entities can't have a match rule.")
-        trimmed = (text or "").strip()
-        pct_raw = fields.get("tolerance_pct_override")
-        abs_raw = fields.get("tolerance_abs_override")
-        pct = None if pct_raw in (None, "") else parse_pct(str(pct_raw))
-        abs_cents = None
-        if abs_raw not in (None, ""):
-            if isinstance(abs_raw, int):
-                abs_cents = abs_raw
-            else:
-                abs_cents = parse_money(str(abs_raw), allow_negative=False)
-        if not trimmed and pct is None and abs_cents is None:
+        if change is _DELETE_RULE:
             self.conn.execute("DELETE FROM rules WHERE entity_id = ?", (entity_id,))
             return
-        if not trimmed and (pct is not None or abs_cents is not None) and not gnucash_account:
-            raise ValidationError("Set match text or remove the tolerance override first.")
-        if not trimmed and not gnucash_account:
-            raise ValidationError("Match text cannot be blank.")
         self.conn.execute(
             """INSERT INTO rules (entity_id, description_contains, tolerance_pct, tolerance_abs)
                VALUES (?, ?, ?, ?)
@@ -934,7 +937,7 @@ class Store:
                  description_contains = excluded.description_contains,
                  tolerance_pct = excluded.tolerance_pct,
                  tolerance_abs = excluded.tolerance_abs""",
-            (entity_id, trimmed if trimmed else "", pct, abs_cents),
+            (entity_id, *change),
         )
 
     def overlaps_for(self, entity_id: int) -> list[Entity]:
@@ -991,6 +994,90 @@ ENTITY_FIELD_NAMES = (
 def entity_fields(ent: Entity) -> dict[str, Any]:
     """Every stored field of ``ent`` as a fields dict for add/update/fork."""
     return {key: getattr(ent, key) for key in ENTITY_FIELD_NAMES}
+
+
+_DELETE_RULE = object()  # _rule_change result: remove the entity's rule
+_NO_AMOUNT_EDIT = object()  # _amount_edit result: leave amount history alone
+
+
+def _cents(amount: Any) -> int:
+    """Whole cents ≥ $0 from an entered amount (already-int values pass through)."""
+    if isinstance(amount, int) and not isinstance(amount, bool):
+        if amount < 0:
+            raise ValidationError("Amount cannot be negative.")
+        return amount
+    cents = parse_money(str(amount), allow_negative=False)
+    if cents is None:
+        raise ValidationError("Enter an amount.")
+    return cents
+
+
+def _first_amount(kind: str, amount: Any) -> int | None:
+    """The first amount_history value for a new entity (§4.0c).
+
+    kind: the entity's kind (expense, income, loan or card).
+    amount: the entered amount or payment; blank only allowed for a card.
+    Returns cents, or None for a card on Auto; raises ValidationError.
+    """
+    if amount in (None, ""):
+        if kind == "card":
+            return None
+        raise ValidationError("Payment is required." if kind == "loan" else "Amount is required.")
+    return _cents(amount)
+
+
+def _amount_edit(kind: str, fields: dict[str, Any]) -> Any:
+    """The amount_history value an Edit save writes at the selected month.
+
+    kind: the entity's kind (expense, income, loan or card).
+    fields: the save's fields ("amount", and "reset_to_auto" for a card).
+    Returns cents, None (card back to Auto), or _NO_AMOUNT_EDIT when a card's
+    blank payment means "unchanged"; raises ValidationError.
+    """
+    amount = fields.get("amount")
+    if kind == "card" and amount in (None, ""):
+        return None if fields.get("reset_to_auto") else _NO_AMOUNT_EDIT
+    if amount in (None, ""):
+        raise ValidationError("Amount is required.")
+    return _cents(amount)
+
+
+def _rule_change(fields: dict[str, Any], kind: str, gnucash_account: str | None) -> Any:
+    """Validate a save's match-rule fields (§4.0d Settings, §6.3).
+
+    fields: the save's fields ("rule_text", "tolerance_pct_override",
+        "tolerance_abs_override").
+    kind: the entity's kind.
+    gnucash_account: the entity's book link after the save.
+    Returns None (no rule fields: leave the rule), _DELETE_RULE, or the
+    (description_contains, tolerance_pct, tolerance_abs) tuple to store.
+    """
+    text = fields.get("rule_text")
+    if text is None and "tolerance_pct_override" not in fields and "tolerance_abs_override" not in fields:
+        return None
+    if kind == "checking" and (
+        (text or "").strip()
+        or fields.get("tolerance_pct_override") not in (None, "")
+        or fields.get("tolerance_abs_override") not in (None, "")
+    ):
+        raise ValidationError("Checking entities can't have a match rule.")
+    trimmed = (text or "").strip()
+    pct_raw = fields.get("tolerance_pct_override")
+    abs_raw = fields.get("tolerance_abs_override")
+    pct = None if pct_raw in (None, "") else parse_pct(str(pct_raw))
+    abs_cents = None
+    if abs_raw not in (None, ""):
+        if isinstance(abs_raw, int):
+            abs_cents = abs_raw
+        else:
+            abs_cents = parse_money(str(abs_raw), allow_negative=False)
+    if not trimmed and pct is None and abs_cents is None:
+        return _DELETE_RULE
+    if not trimmed and (pct is not None or abs_cents is not None) and not gnucash_account:
+        raise ValidationError("Set match text or remove the tolerance override first.")
+    if not trimmed and not gnucash_account:
+        raise ValidationError("Match text cannot be blank.")
+    return (trimmed if trimmed else "", pct, abs_cents)
 
 
 def _int_or_none(value: Any) -> int | None:

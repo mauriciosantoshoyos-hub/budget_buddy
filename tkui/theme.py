@@ -462,19 +462,25 @@ class ThemeManager:
 
     Widgets find it with ``get_manager(widget)``. ``subscribe(callback)`` runs
     ``callback(colors)`` after every apply (icons, custom canvases, app state).
+    ``min_size`` / ``max_size`` bound the text size (default 8–22 pt).
     """
 
-    def __init__(self, root, theme='house-dark', size=11, theme_dirs=()):
+    def __init__(self, root, theme='house-dark', size=11, theme_dirs=(), min_size=MIN_SIZE, max_size=MAX_SIZE):
         self.root = root
+        # Apps may allow a wider text-size range than the library default.
+        self.min_size, self.max_size = int(min_size), int(max_size)
         self.themes = load_themes(*theme_dirs)
         if theme not in self.themes:
             raise KeyError(f'Unknown theme {theme!r}; available: {", ".join(self.themes)}')
         self.theme_id = theme
-        self.size = max(MIN_SIZE, min(MAX_SIZE, int(size)))
+        self.size = self._clamp(size)
         self.default_size = self.size
         self._callbacks = []
         root._tkui_manager = self
         self._fonts()
+
+    def _clamp(self, size):
+        return max(self.min_size, min(self.max_size, int(size)))
 
     @property
     def theme(self):
@@ -507,7 +513,7 @@ class ThemeManager:
                 raise KeyError(f'Unknown theme {theme!r}')
             self.theme_id = theme
         if size is not None:
-            self.size = max(MIN_SIZE, min(MAX_SIZE, int(size)))
+            self.size = self._clamp(size)
         self._fonts()
         apply_styles(self.root, self.colors, self.size)
         repaint(self.root, self.colors)

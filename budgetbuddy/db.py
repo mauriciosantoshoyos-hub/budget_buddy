@@ -13,7 +13,12 @@ from typing import Any
 
 from budgetbuddy import APP_NAME, SCHEMA_VERSION
 from budgetbuddy.applog import ensure_private_dir, ensure_private_file
-from budgetbuddy.errors import BudgetError, SchemaTooNewError
+from budgetbuddy.errors import (
+    BudgetError,
+    DatabaseDamagedError,
+    SchemaTooNewError,
+    ValidationError,
+)
 from budgetbuddy.paths import (
     BACKUP_COUNT,
     backup_path,
@@ -149,7 +154,9 @@ class InstanceLock:
 def connect(path: Path | None = None, *, readonly: bool = False) -> sqlite3.Connection:
     target = path or db_path()
     if readonly:
-        uri = f"file:{target}?mode=ro"
+        # as_uri() percent-encodes the path, so "#", "?" or "%" in it can't
+        # be read as URI syntax.
+        uri = Path(target).resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
     else:
         conn = sqlite3.connect(target)
@@ -198,6 +205,16 @@ def quick_check(conn: sqlite3.Connection) -> bool:
     return row is not None and str(row[0]).lower() == "ok"
 
 
+def has_app_schema(conn: sqlite3.Connection) -> bool:
+    """True if ``conn`` holds this app's schema (a settings row, version ≥ 1).
+
+    conn: the database to look at.
+    Returns False for an empty or foreign SQLite file, which must never be
+    rotated into a backup, counted as a good backup or migrated.
+    """
+    return schema_version(conn) >= 1
+
+
 def schema_version(conn: sqlite3.Connection) -> int:
     try:
         row = conn.execute("SELECT schema_version FROM settings WHERE id = 1").fetchone()
@@ -210,6 +227,10 @@ def schema_version(conn: sqlite3.Connection) -> int:
 
 def migrate(conn: sqlite3.Connection, target: int = SCHEMA_VERSION) -> None:
     version = schema_version(conn)
+    if version < 1:
+        # A real database always starts at a numbered schema (§8); version 0
+        # means no settings table, so there is nothing to migrate.
+        raise BudgetError(f"This is not a {APP_NAME} database.")
     if version > target:
         raise SchemaTooNewError(
             f"This database is from a newer {APP_NAME} (schema {version})."
@@ -217,10 +238,9 @@ def migrate(conn: sqlite3.Connection, target: int = SCHEMA_VERSION) -> None:
     while version < target:
         step = version + 1
         fn = MIGRATIONS.get(step)
-        if fn is None and step != 1:
+        if fn is None:
             raise BudgetError(f"No migration to schema {step}.")
-        if fn is not None:
-            fn(conn)
+        fn(conn)
         conn.execute("UPDATE settings SET schema_version = ? WHERE id = 1", (step,))
         version = step
     conn.commit()
@@ -239,7 +259,7 @@ def backup_to(src: sqlite3.Connection, dest_path: Path) -> None:
 
 def rotate_backups(src: sqlite3.Connection) -> None:
     if not quick_check(src):
-        raise BudgetError("Database failed a integrity check; it was not backed up.")
+        raise BudgetError("Database failed an integrity check; it was not backed up.")
     third = backup_path(3)
     second = backup_path(2)
     first = backup_path(1)
@@ -264,12 +284,15 @@ def newest_good_backup(max_schema: int = SCHEMA_VERSION) -> Path | None:
         except sqlite3.Error:
             continue
         try:
-            if not quick_check(conn):
+            if not quick_check(conn) or not has_app_schema(conn):
                 continue
             ver = schema_version(conn)
             if ver > max_schema:
                 continue
             return path
+        except sqlite3.DatabaseError:
+            # Not an SQLite file at all ("file is not a database").
+            continue
         finally:
             conn.close()
     return None
@@ -296,6 +319,9 @@ def list_backups() -> list[dict[str, Any]]:
                 if not quick_check(conn):
                     info["usable"] = False
                     info["reason"] = "Failed integrity check"
+                elif not has_app_schema(conn):
+                    info["usable"] = False
+                    info["reason"] = f"Not a {APP_NAME} database"
                 else:
                     ver = schema_version(conn)
                     info["schema_version"] = ver
@@ -370,6 +396,9 @@ def _insert_row(conn: sqlite3.Connection, table: str, row: dict[str, Any]) -> No
 
 
 def load_app_data_into(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
+    # Rows go in by table and id, so an entity may point (pay_from /
+    # deposit_to) at a later id; check references at commit, as undo does.
+    conn.execute("PRAGMA defer_foreign_keys = ON")
     for table in TABLES:
         conn.execute(f"DELETE FROM {table}")
     settings = data["settings"]
@@ -404,11 +433,24 @@ def parse_export(text: str) -> dict[str, Any]:
         raise BudgetError("Not a BudgetBuddy export.")
     if "schema_version" not in data or "settings" not in data:
         raise BudgetError("Not a BudgetBuddy export.")
-    if int(data["schema_version"]) > SCHEMA_VERSION:
+    version = data["schema_version"]
+    if type(version) is not int or version < 1:
+        raise ValidationError("Not a BudgetBuddy export (bad schema_version).")
+    if version > SCHEMA_VERSION:
         raise BudgetError(
             f"This export is from a newer {APP_NAME} (schema {data['schema_version']})."
         )
     return data
+
+
+def db_file_present(path: Path) -> bool:
+    """True if a database file with content exists at ``path``.
+
+    path: where the database lives.
+    A zero-length file (e.g. left by a crash during first-run creation) holds
+    no data, so start-up treats it like a missing database.
+    """
+    return path.exists() and path.stat().st_size > 0
 
 
 @contextmanager
@@ -429,15 +471,23 @@ def open_app_db(
     """Open or create the database after lock/prefs (caller handles those)."""
     target = path or db_path()
     ensure_private_dir(target.parent)
-    if not target.exists():
+    if not db_file_present(target):
         backup = newest_good_backup()
         if backup is not None:
             raise FileNotFoundError(str(backup))
         return create_new_db(target)
     conn = connect(target)
-    if not quick_check(conn):
+    try:
+        healthy = quick_check(conn)
+        is_app = healthy and has_app_schema(conn)
+    except sqlite3.DatabaseError:
+        healthy = is_app = False
+    if not healthy:
         conn.close()
-        raise BudgetError("Database failed a integrity check.")
+        raise DatabaseDamagedError("The database failed an integrity check.")
+    if not is_app:
+        conn.close()
+        raise DatabaseDamagedError(f"The database file is not a {APP_NAME} database.")
     ver = schema_version(conn)
     if ver > SCHEMA_VERSION:
         conn.close()

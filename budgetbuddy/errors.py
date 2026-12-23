@@ -15,3 +15,7 @@ class SchemaTooNewError(BudgetError):
 
 class BookError(BudgetError):
     """GnuCash book could not be used."""
+
+
+class DatabaseDamagedError(BudgetError):
+    """The database file failed its integrity check or isn't an app database."""

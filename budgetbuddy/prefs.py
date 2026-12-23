@@ -36,20 +36,36 @@ def _round_half_up_int(value: float) -> int:
 
 
 def clamp_text_size(value: Any) -> int:
+    """Turn a stored text size into a usable point size (§8 Prefs).
+
+    value: the raw ``text_size`` from prefs.json (any JSON type).
+    Returns a whole size within 8–32; a value that isn't a finite number
+    (including JSON's Infinity / NaN, or a string like "1e400") gets the default.
+    """
     if isinstance(value, bool):
         return DEFAULT_TEXT_SIZE
     if isinstance(value, int):
         n = value
-    elif isinstance(value, float):
-        n = _round_half_up_int(value)
-    elif isinstance(value, str):
+    elif isinstance(value, (float, str)):
         try:
-            n = _round_half_up_int(float(value))
+            number = float(value)
         except ValueError:
             return DEFAULT_TEXT_SIZE
+        if not math.isfinite(number):
+            return DEFAULT_TEXT_SIZE
+        n = _round_half_up_int(number)
     else:
         return DEFAULT_TEXT_SIZE
     return max(MIN_TEXT_SIZE, min(MAX_TEXT_SIZE, n))
+
+
+def valid_horizon(value: Any) -> bool:
+    """True if ``value`` is one of the allowed projection horizons.
+
+    value: the raw ``horizon`` from prefs (any JSON type). It must be a real
+    int: ``12.0`` and ``True`` compare equal to ints but are not valid.
+    """
+    return type(value) is int and value in HORIZONS
 
 
 def default_prefs() -> dict[str, Any]:
@@ -97,7 +113,7 @@ def load_prefs(path: Path | None = None) -> dict[str, Any]:
         if key in THEMES:
             prefs["theme"] = key
     horizon = data.get("horizon")
-    if horizon in HORIZONS:
+    if valid_horizon(horizon):
         prefs["horizon"] = horizon
     sections = data.get("sections_open")
     if isinstance(sections, dict):
@@ -120,7 +136,7 @@ def save_prefs(prefs: dict[str, Any], path: Path | None = None) -> None:
         "theme": prefs.get("theme") if prefs.get("theme") in THEMES else DEFAULT_THEME,
         "sections_open": prefs.get("sections_open") or default_prefs()["sections_open"],
         "last_viewed_month": prefs.get("last_viewed_month"),
-        "horizon": prefs.get("horizon") if prefs.get("horizon") in HORIZONS else DEFAULT_HORIZON,
+        "horizon": prefs.get("horizon") if valid_horizon(prefs.get("horizon")) else DEFAULT_HORIZON,
     }
     tmp = target.with_suffix(target.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

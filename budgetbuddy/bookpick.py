@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
-
+from budgetbuddy.gnucash import default_currency
 from budgetbuddy.model import Store
 
 NONE_LABEL = "None"
@@ -18,15 +17,15 @@ _TYPES = {
 
 
 def book_currency(book) -> str | None:
-    """The book's currency: the root account's commodity (§6.1)."""
+    """The book's currency (§6.1), the same one ``Book.is_foreign`` uses.
+
+    book: the open book (or a stand-in with ``accounts()``).
+    Returns the root account's commodity, or the shared fallback when the root has none.
+    """
     if getattr(book, "currency", None):
         return book.currency
-    counts = Counter(
-        a.commodity_guid
-        for a in book.accounts()
-        if a.commodity_guid and a.account_type not in ("ROOT", "STOCK", "MUTUAL", "TRADING")
-    )
-    return counts.most_common(1)[0][0] if counts else None
+    root = book.account(book.root_guid) if getattr(book, "root_guid", None) else None
+    return default_currency(book.accounts(), root)
 
 
 def ineligible_reason(book, guid: str, kind: str, currency: str | None = None) -> str | None:

@@ -4,12 +4,11 @@ from __future__ import annotations
 import calendar
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal
 
-from budgetbuddy.detect import detect_recurring
+from budgetbuddy.detect import detect_recurring, shift_month, tolerance_cents
 from budgetbuddy.gnucash import Book
 from budgetbuddy.money import format_money
-from budgetbuddy.months import add_months
+from budgetbuddy.months import FIRST_MONTH, LAST_MONTH
 from budgetbuddy.monthview import amount_for, attach_kinds
 
 FINDING_TYPES = ('untracked','missing','amount_drift','balance_drift','stale','link_broken')
@@ -73,7 +72,9 @@ def _occurrences(store, e, selected):
     """Expected due dates of ``e`` in the months around ``selected`` (amount ≠ $0)."""
     out = []
     for offset in (-1, 0, 1):
-        mon = add_months(selected, offset)
+        mon = shift_month(selected, offset)
+        if not FIRST_MONTH <= mon <= LAST_MONTH:
+            continue  # no entity is in range past the §4.0d year limits
         if e.frequency == 'yearly' and e.kind in ('expense', 'income') and (
             (e.due_month if e.kind == 'expense' else e.deposit_month) != int(mon[5:7])
         ):
@@ -178,13 +179,47 @@ def _ignored(store,f):
     else:row=store.conn.execute('SELECT 1 FROM ignored WHERE finding_type=? AND entity_id=? AND month=?',(f.finding_type,f.entity_id,f.month)).fetchone()
     return bool(row)
 
+def _occurrence_findings(store, e, month: str, amount: int, matched: int | None, settings) -> list[Finding]:
+    """Missing or Amount drift for ``e``'s occurrence in ``month`` (§6.4).
+
+    store: app data, for the entity's match rule and amount history.
+    e: the shown, linked entity.
+    month: the selected month.
+    amount: the entity's amount in effect that month (not $0).
+    matched: the matched amount assigned to that occurrence, or None.
+    settings: the Settings row, for the default tolerance.
+    Returns zero or one finding.
+    """
+    if matched is None:
+        return [Finding('missing',f'{e.name}: no matching GnuCash transaction',e.id,month,e.gnucash_account)]
+    rule=_rule(store,e)
+    pct=str(rule['tolerance_pct'] if rule and rule['tolerance_pct'] is not None else settings['tolerance_pct'])
+    abst=int(rule['tolerance_abs'] if rule and rule['tolerance_abs'] is not None else settings['tolerance_abs'])
+    if abs(matched-amount)<=tolerance_cents(amount,pct,abst):
+        return []
+    return [Finding('amount_drift',f'{e.name} is {format_money(amount)} in app, {format_money(matched)} in GnuCash',e.id,month,e.gnucash_account,matched_amount=matched,can_update_amount=not(e.kind=='card' and store.amount_in_effect(e.id,month) is None))]
+
+def _read_window(store, month: str, stale_months: int) -> tuple[str, str]:
+    """``(first, last)`` YYYYMMDD days of the book to read for an audit of ``month``.
+
+    store: app data, for the earliest Stale ignore (its months back to ``month`` must be read).
+    month: the selected month.
+    stale_months: the Settings Stale window for monthly entities.
+    Returns the days, reaching back over the longest Stale window (13 months
+    for yearly items) and forward past the next month's match window.
+    """
+    first=shift_month(month,-max(13,stale_months))
+    row=store.conn.execute("SELECT MIN(month) FROM ignored WHERE finding_type='stale' AND month<=?",(month,)).fetchone()
+    if row and row[0] and row[0]<first:
+        first=row[0]
+    return first.replace('-','')+'01', shift_month(month,13).replace('-','')+'31'
+
 def run_audit(store, month: str, book: Book | None) -> AuditResult:
     if book is None:return AuditResult([],0)
     settings=store.settings(); entities=[attach_kinds(store,e) for e in store.entities()]
     inrange=[e for e in entities if e.is_in_range(month)]
     not_linked=sum(not _is_linked(store,e) for e in inrange)
-    low=add_months(month,-13)+'-01'; high=add_months(month,13).replace('-','')+'31'
-    groups=_splits(book,low.replace('-',''),high)
+    groups=_splits(book,*_read_window(store,month,int(settings['stale_months'])))
     dates={tx:_date(ss[0]['post_date']) for tx,ss in groups.items()}
     linked=[e for e in entities if e.kind!='checking' and _is_linked(store,e) and (not e.gnucash_account or _link_ok(book,e))]
     window=int(settings['match_window_days'])
@@ -206,15 +241,13 @@ def run_audit(store, month: str, book: Book | None) -> AuditResult:
         if e.kind not in ('expense','income','loan','card') or not _is_linked(store,e):continue
         amount=amount_for(store,e,month)
         if not amount:continue
-        matched=assignments.get((e.id,month))
-        if matched is not None:
-            actual=matched; rule=_rule(store,e)
-            pct=Decimal(rule['tolerance_pct'] if rule and rule['tolerance_pct'] is not None else settings['tolerance_pct'])/100
-            abst=int(rule['tolerance_abs'] if rule and rule['tolerance_abs'] is not None else settings['tolerance_abs'])
-            if abs(actual-amount)>max(int(Decimal(amount)*pct),abst):findings.append(Finding('amount_drift',f'{e.name} is {format_money(amount)} in app, {format_money(actual)} in GnuCash',e.id,month,e.gnucash_account,matched_amount=actual,can_update_amount=not(e.kind=='card' and store.amount_in_effect(e.id,month) is None)))
-        else:findings.append(Finding('missing',f'{e.name}: no matching GnuCash transaction',e.id,month,e.gnucash_account))
-        stale=int(settings['stale_months']) if e.frequency=='monthly' else 13
-        start=add_months(month,1-stale)
+        # Missing / Amount drift need an expected occurrence this month: a yearly
+        # item only in its due / deposit month (§6.4). Stale still runs below.
+        if e.is_shown(month):
+            findings.extend(_occurrence_findings(store,e,month,amount,assignments.get((e.id,month)),settings))
+        # Loans and cards count as monthly (frequency None); only yearly items get 13 (§6.4).
+        stale=13 if e.frequency=='yearly' else int(settings['stale_months'])
+        start=shift_month(month,1-stale)
         if e.start_month<=start:
             all_months=sorted({_ym(m[1]) for m in _matches_entity(store,book,e,groups,dates,month,0,stale=True)})
             if not any(start<=m<=month for m in all_months):

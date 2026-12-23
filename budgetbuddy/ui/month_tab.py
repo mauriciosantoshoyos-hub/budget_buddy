@@ -9,6 +9,8 @@ from budgetbuddy import inline, paychecks
 from budgetbuddy.errors import ValidationError
 from budgetbuddy.money import format_money
 from budgetbuddy.months import (
+    FIRST_MONTH,
+    LAST_MONTH,
     add_months,
     parse_month,
     surrounding_months,
@@ -37,6 +39,29 @@ from budgetbuddy.ui.entity_dialog import (
 MONTH_COLUMNS = ("name", "amount", "pay", "day", "status", "detail", "notes")
 # Treeview column id -> inline-editable field (§5.2); Status/Notes are click-only.
 COLUMN_KEYS = {"#1": "name", "#2": "amount", "#3": "pay", "#4": "day", "#6": "detail"}
+CONTROL_MASK = 0x0004  # Tk event.state bit for a held Control key
+
+
+def step_buttons_enabled(month: str | None) -> tuple[bool, bool]:
+    """Whether ‹ and › can step from ``month`` (§4.0d year bounds).
+
+    ``month`` is the selected YYYY-MM, or None before one is chosen.
+    Returns (previous enabled, next enabled).
+    """
+    if not month:
+        return False, False
+    return month > FIRST_MONTH, month < LAST_MONTH
+
+
+def sections_with(sections_open: dict[str, bool] | None, changes: dict[str, bool]) -> dict[str, bool]:
+    """A new open/closed map for the Month sections (prefs, §8).
+
+    ``sections_open`` is the saved map (missing keys mean open);
+    ``changes`` the sections just opened (True) or closed (False).
+    Returns a fresh map for every section, leaving the input unchanged.
+    """
+    base = {key: bool((sections_open or {}).get(key, True)) for key in SECTIONS}
+    return {**base, **{k: v for k, v in changes.items() if k in base}}
 
 
 class MonthPane:
@@ -55,13 +80,13 @@ class MonthPane:
         tab.rowconfigure(1, weight=1)
         top = ttk.Frame(tab)
         top.grid(row=0, column=0, sticky="ew")
-        btn_prev = ttk.Button(top, text="‹", width=3, command=lambda: self._step(-1))
+        btn_prev = self.btn_prev = ttk.Button(top, text="‹", width=3, command=lambda: self._step(-1))
         btn_prev.pack(side="left")
         self.month_var = tk.StringVar(value=self.host.selected_month or "")
         self.month_combo = ttk.Combobox(top, textvariable=self.month_var, width=10, state="readonly")
         self.month_combo.pack(side="left", padx=4)
         self.month_combo.bind("<<ComboboxSelected>>", lambda e: self._set_month(self.month_var.get()))
-        btn_next = ttk.Button(top, text="›", width=3, command=lambda: self._step(1))
+        btn_next = self.btn_next = ttk.Button(top, text="›", width=3, command=lambda: self._step(1))
         btn_next.pack(side="left")
         self.totals_var = tk.StringVar(value="")
         ttk.Label(top, textvariable=self.totals_var).pack(side="left", padx=16)
@@ -132,8 +157,14 @@ class MonthPane:
             self.tree.bind(seq, lambda e: self._cancel_edit(), add="+")
         self.cell_tip = CellTip(self.tree, tips)
         self.tree.bind("<space>", lambda e: self.toggle_status())
-        self.tree.bind("n", lambda e: self.notes())
+        # A plain "n" binding also matches Ctrl+N; let that reach the app's Add shortcut.
+        self.tree.bind("n", lambda e: None if e.state & CONTROL_MASK else self.notes())
         self.tree.bind("<Delete>", lambda e: self.delete())
+        # The Treeview's own Left/Right would also collapse/expand the selected section.
+        self.tree.bind("<Alt-Left>", lambda e: self.host._month_step(-1))
+        self.tree.bind("<Alt-Right>", lambda e: self.host._month_step(1))
+        self.tree.bind("<<TreeviewOpen>>", lambda e: self._remember_section(True), add="+")
+        self.tree.bind("<<TreeviewClose>>", lambda e: self._remember_section(False), add="+")
         self._sync_buttons()
         self._fill_months()
 
@@ -144,6 +175,9 @@ class MonthPane:
         values = surrounding_months(month, 12)
         self.month_combo["values"] = values
         self.month_var.set(month)
+        prev_ok, next_ok = step_buttons_enabled(month)
+        self.btn_prev.state(["!disabled"] if prev_ok else ["disabled"])
+        self.btn_next.state(["!disabled"] if next_ok else ["disabled"])
 
     def _step(self, delta: int) -> None:
         if not self.host.selected_month:
@@ -169,9 +203,7 @@ class MonthPane:
 
     def refresh(self) -> None:
         tree = self.tree
-        open_state = {
-            s: tree.item(s, "open") if tree.exists(s) else True for s in SECTIONS
-        }
+        open_state = sections_with(self.host.prefs.get("sections_open"), {})
         self._cancel_edit()
         if hasattr(self, "cell_tip"):
             self.cell_tip.hide()
@@ -362,6 +394,17 @@ class MonthPane:
             return "break"
         ent = self.host.store.entity(eid)
         deps = self.host.store.dependents(eid)
+        if deps and ent.kind in ("checking", "card"):
+            # §4.0: it can't be deleted while used; offer to deactivate instead.
+            if messagebox.askyesno(
+                "Delete",
+                f"{ent.name} can't be deleted while it's used by: "
+                + ", ".join(d.name for d in deps)
+                + ".\n\nDeactivate it instead (stop it from a month on)?",
+                parent=self.host.root,
+            ):
+                self.deactivate()
+            return "break"
         msg = f"Delete {ent.name}? It's removed from every month. To stop it from now on, use Deactivate."
         if deps:
             msg += "\n\nStill used by: " + ", ".join(d.name for d in deps)
@@ -439,12 +482,36 @@ class MonthPane:
         return "break"
 
     def expand_all(self) -> None:
-        for iid in self.tree.get_children():
-            self.tree.item(iid, open=True)
+        self._set_sections_open(True)
 
     def collapse_all(self) -> None:
-        for iid in self.tree.get_children():
-            self.tree.item(iid, open=False)
+        self._set_sections_open(False)
+
+    def _set_sections_open(self, is_open: bool) -> None:
+        shown = self.tree.get_children()
+        for iid in shown:
+            self.tree.item(iid, open=is_open)
+        self._save_sections({iid: is_open for iid in shown})
+
+    def _remember_section(self, is_open: bool) -> None:
+        # <<TreeviewOpen>> / <<TreeviewClose>> act on the focus item.
+        iid = self.tree.focus()
+        if iid in SECTIONS:
+            self._save_sections({iid: is_open})
+
+    def _save_sections(self, changes: dict[str, bool]) -> None:
+        from budgetbuddy.prefs import save_prefs
+
+        prefs = self.host.prefs
+        prefs["sections_open"] = sections_with(prefs.get("sections_open"), changes)
+        save_prefs(prefs)
+
+    def toggle_audit(self) -> None:
+        """Collapse the audit panel if it is shown, else show it (Ctrl+Shift+A)."""
+        if str(self.audit.frame) in self.split.panes():
+            self._hide_audit()
+        else:
+            self._show_audit()
 
     def _on_double(self, event) -> str | None:
         if self.tree.identify_region(event.x, event.y) != "cell":

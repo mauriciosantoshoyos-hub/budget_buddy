@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import tempfile
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
@@ -17,27 +18,69 @@ GNUCASH_TABLES = ("accounts", "splits", "transactions", "books")
 
 
 def describe_unreadability(path: str | Path | None) -> str | None:
-    if not path:
-        return "No book path set."
+    """The §6.1 message for a book path that can't be opened at all, or None.
+
+    path: the configured book path (may be empty).
+    Returns "No book set", "Book not found at <path>", "Can't read book: <reason>" or None.
+    """
+    if path is None or not str(path).strip():
+        return "No book set"
     p = Path(path)
-    if not p.exists():
-        return "Book file is missing."
+    try:
+        if not p.exists():
+            return f"Book not found at {p}"
+    except OSError as exc:
+        return f"Can't read book: {exc}"
     return None
+
+
+def _is_busy(exc: sqlite3.Error) -> bool:
+    """SQLITE_BUSY / SQLITE_LOCKED: GnuCash has the book open; read a copy instead (§6.1)."""
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def default_currency(accounts: list[BookAccount], root: BookAccount | None) -> str | None:
+    """The book's currency (§6.1): the root account's commodity.
+
+    accounts: the book's real (non-template) accounts.
+    root: the root account, if any.
+    Returns that commodity GUID; a root without one falls back to the most
+    common commodity of the ordinary accounts (None if there are none), so
+    the wizard, the audit and the Book account picker all agree.
+    """
+    if root is not None and root.commodity_guid:
+        return root.commodity_guid
+    counts = Counter(
+        a.commodity_guid
+        for a in accounts
+        if a.commodity_guid and a.account_type not in ("ROOT", "STOCK", "MUTUAL", "TRADING")
+    )
+    return counts.most_common(1)[0][0] if counts else None
 
 
 def local_date(post_date: str | None) -> str | None:
     """A book ``post_date`` (stored in UTC) as the local ``YYYY-MM-DD`` (§6.1).
 
     GnuCash writes ``YYYY-MM-DD HH:MM:SS`` in UTC (older books may append a
-    ``+0000``-style offset); a bare date is taken as already local.
+    ``+0000``-style offset, or use ``YYYYMMDDHHMMSS``); a bare date is taken
+    as already local.
     """
     if not post_date:
         return None
     raw = str(post_date).strip()
+    if len(raw) == 14 and raw.isdigit():
+        # Older GnuCash SQL books: YYYYMMDDHHMMSS, in UTC.
+        try:
+            moment = datetime.strptime(raw + "+0000", "%Y%m%d%H%M%S%z")
+        except ValueError:
+            return None
+        return moment.astimezone().strftime("%Y-%m-%d")
     if len(raw) <= 10:
         return raw[:10]
     try:
-        moment = datetime.strptime(raw[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+        # Parsed as UTC, then re-zoned below if the text carries its own offset.
+        moment = datetime.strptime(raw[:19].replace("T", " ") + " +0000", "%Y-%m-%d %H:%M:%S %z")
     except ValueError:
         return raw[:10]
     offset = raw[19:].strip()
@@ -50,17 +93,17 @@ def local_date(post_date: str | None) -> str | None:
 
 def _open_sqlite(path: Path) -> sqlite3.Connection:
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        # as_uri escapes #, ? and % so a book path containing them still opens.
+        conn =sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     except sqlite3.Error as exc:
         raise BookError(f"Can't read book: {exc}") from exc
     conn.row_factory = sqlite3.Row
     conn.create_function("local_date", 1, local_date, deterministic=True)
-    names = {
-        r[0]
-        for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        )
-    }
+    try:
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    except sqlite3.Error:
+        conn.close()
+        raise
     if not set(GNUCASH_TABLES).issubset(names):
         conn.close()
         raise BookError("Not a GnuCash book")
@@ -81,31 +124,48 @@ class BookAccount:
 
 class Book:
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
-        reason = describe_unreadability(self.path)
+        """Open ``path`` read-only; every failure is a ``BookError`` with the §6.1 message.
+
+        path: the configured book path.
+        """
+        reason = describe_unreadability(path)
         if reason:
             raise BookError(reason)
-        with open(self.path, "rb") as fh:
-            header = fh.read(64)
+        self.path = Path(path)
+        try:
+            with open(self.path, "rb") as fh:
+                header = fh.read(64)
+        except OSError as exc:  # a directory, permission denied, …
+            raise BookError(f"Can't read book: {exc}") from exc
         if header.startswith(b"\x1f\x8b") or header.lstrip().startswith(b"<?xml") or b"gnc-v2" in header:
             raise BookError("This book is XML; in GnuCash use File › Save As… › sqlite3")
         if not header.startswith(b"SQLite format 3\x00"):
             raise BookError("Not a SQLite book")
         try:
-            self.conn = _open_sqlite(self.path)
-        except sqlite3.OperationalError as exc:
-            msg = str(exc).lower()
-            if "locked" in msg or "busy" in msg:
-                self.conn = self._temp_copy()
-            else:
-                raise BookError("Not a GnuCash book") from exc
+            self._read(_open_sqlite(self.path))
         except sqlite3.Error as exc:
-            raise BookError("Not a GnuCash book") from exc
-        self._accounts = self._load_accounts()
-        self.root_guid = self._root("root_account_guid")
-        self.template_root_guid = self._root("root_template_guid")
-        root = self._accounts.get(self.root_guid or "")
-        self.currency = root.commodity_guid if root else None
+            if not _is_busy(exc):
+                raise BookError(f"Can't read book: {exc}") from exc
+            conn = self._temp_copy()
+            try:
+                self._read(conn)
+            except sqlite3.Error as again:
+                self.close()
+                raise BookError(f"Can't read book: {again}") from again
+        except OSError as exc:
+            raise BookError(f"Can't read book: {exc}") from exc
+
+    def _read(self, conn: sqlite3.Connection) -> None:
+        """Take ``conn`` and load the accounts, roots and currency; ``conn`` is closed on failure."""
+        self.conn = conn
+        try:
+            self._accounts = self._load_accounts()
+            self.root_guid = self._root("root_account_guid")
+            self.template_root_guid = self._root("root_template_guid")
+        except Exception:
+            conn.close()
+            raise
+        self.currency = default_currency(self.accounts(), self._accounts.get(self.root_guid or ""))
 
     def _temp_copy(self) -> sqlite3.Connection:
         fd, name = tempfile.mkstemp(prefix="budgetbuddy-book-")

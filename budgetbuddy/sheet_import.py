@@ -14,12 +14,14 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
-from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
 from budgetbuddy.errors import ValidationError
 from budgetbuddy.model import Store
+from budgetbuddy.money import MONEY_MAX, format_money
+from budgetbuddy.months import YEAR_MAX, YEAR_MIN
+from budgetbuddy.undo import capture, restore
 
 _NS = {
     "table": "urn:oasis:names:tc:opendocument:xmlns:table:1.0",
@@ -36,6 +38,11 @@ MONTHS = {
     )
 }
 _APR = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-([0-9]{2})")
+_MAX_CENTS = int(MONEY_MAX * 100)
+# Identical rows the file stores once with a repeat count; empty rows are dropped
+# before this applies, so the cap only guards against a runaway count.
+_MAX_ROW_REPEAT = 50
 
 
 def read_ods(path: Path) -> dict[str, list[list[str]]]:
@@ -54,15 +61,19 @@ def read_ods(path: Path) -> dict[str, list[list[str]]]:
                 if cell.tag not in (_T + "table-cell", _T + "covered-table-cell"):
                     continue
                 rep = min(int(cell.get(_T + "number-columns-repeated", "1")), 20)
-                if cell.get(_O + "value-type") in ("float", "currency", "percentage"):
+                kind = cell.get(_O + "value-type")
+                if kind in ("float", "currency", "percentage"):
                     value = cell.get(_O + "value", "")
+                elif kind == "date":
+                    # The display text depends on the cell's format; the value is ISO.
+                    value = cell.get(_O + "date-value", "")
                 else:
                     value = " ".join("".join(p.itertext()) for p in cell.findall("text:p", _NS))
                 cells.extend([value.strip()] * rep)
             while cells and not cells[-1]:
                 cells.pop()
             if cells:
-                rows.extend([cells] * min(int(row.get(_T + "number-rows-repeated", "1")), 1))
+                rows.extend([cells] * min(int(row.get(_T + "number-rows-repeated", "1")), _MAX_ROW_REPEAT))
         sheets[table.get(_T + "name", "")] = rows
     return sheets
 
@@ -78,6 +89,9 @@ def _cents(text: str) -> int | None:
 
 
 def _day(text: str) -> int | None:
+    iso = _ISO_DATE.match(text)
+    if iso:
+        return int(iso.group(1))
     try:
         day = int(Decimal(text))
     except (InvalidOperation, ValueError):
@@ -103,8 +117,26 @@ class Row:
     note: str = ""
 
 
-def parse_sheet(rows: list[list[str]]) -> list[Row]:
+def amount_problem(cents: int) -> str | None:
+    """Why a spreadsheet amount can't be imported (§4.0d), or None if it can.
+
+    ``cents`` is the cell's amount. Amounts are ≥ $0 and at most the money maximum.
+    """
+    if cents < 0:
+        return f"{format_money(cents)} is negative (amounts are $0 or more)"
+    if cents > _MAX_CENTS:
+        return f"{format_money(cents)} is over {format_money(_MAX_CENTS)}"
+    return None
+
+
+def parse_sheet(rows: list[list[str]]) -> tuple[list[Row], list[str]]:
+    """The importable rows of one month sheet.
+
+    ``rows`` are the sheet's cell strings (from :func:`read_ods`). Returns the
+    rows and, for each row left out because of its amount, a short reason.
+    """
     out: list[Row] = []
+    skipped: list[str] = []
     section = ""
     for cells in rows:
         c = cells + [""] * (7 - len(cells))
@@ -125,11 +157,15 @@ def parse_sheet(rows: list[list[str]]) -> list[Row]:
         amount = _cents(second)
         if amount is None:
             continue
+        problem = amount_problem(amount)
+        if problem is not None:
+            skipped.append(f"{first}: {problem}")
+            continue
         if section == "income":
             out.append(Row("income", first, amount, day=_day(c[2])))
         else:
             out.append(Row(section, first, amount, c[2], c[3], c[4], _day(c[5]), c[6]))
-    return out
+    return out, skipped
 
 
 @dataclass
@@ -145,29 +181,50 @@ class Plan:
     first: str
     last: str
     items: list[Item]
+    skipped: tuple[str, ...] = ()  # "<Month>: <name>: <reason>" for rows left out
+
+
+def year_from_name(path: Path | str) -> int | None:
+    """The budget year in a spreadsheet's file name (e.g. ``2026_budget.ods``).
+
+    ``path`` is the file. Returns None when the name holds no year 1900–2999;
+    the caller then asks for it (§1.1: the clock is never read).
+    """
+    found = re.search(r"(?<![0-9])([0-9]{4})(?![0-9])", Path(path).name)
+    if found is None:
+        return None
+    year = int(found.group(1))
+    return year if YEAR_MIN <= year <= YEAR_MAX else None
 
 
 def build_plan(path: Path, year: int | None = None) -> Plan:
+    """Read a budget spreadsheet into the items to create.
+
+    ``path`` is the .ods file; ``year`` the budget year, else taken from the
+    file name. Raises ValidationError when neither gives a year or no month
+    sheet has a table. Returns the plan (items, month span, skipped rows).
+    """
     if year is None:
-        found = re.search(r"(20\d\d)", Path(path).name)
-        year = int(found.group(1)) if found else date.today().year
+        year = year_from_name(path)
+    if year is None:
+        raise ValidationError("The file name has no year (e.g. 2026_budget.ods): say which year it is.")
     by_month: dict[str, list[Row]] = {}
+    skipped: list[tuple[str, str]] = []
     for name, rows in read_ods(Path(path)).items():
         num = MONTHS.get(name.strip().casefold())
         if num:
-            by_month[f"{year:04d}-{num:02d}"] = parse_sheet(rows)
+            month = f"{year:04d}-{num:02d}"
+            by_month[month], reasons = parse_sheet(rows)
+            skipped += [(month, f"{name.strip()}: {r}") for r in reasons]
     by_month = {m: r for m, r in sorted(by_month.items()) if r}
     if not by_month:
         raise ValidationError("No month sheets (January … December) with a Name / Amount table found.")
     months = list(by_month)
 
-    card_keys = {norm(r.pay) for rs in by_month.values() for r in rs if r.section == "autopay" and r.pay}
-    checking: dict[str, Item] = {}
-    items: dict[tuple[str, str, int], Item] = {}
-    cards: dict[str, Item] = {}
+    autopay_keys = {norm(r.pay) for rs in by_month.values() for r in rs if r.section == "autopay" and r.pay}
 
-    def is_card(row: Row) -> bool:
-        return norm(row.name) in card_keys or row.name.upper().endswith(" CC")
+    def card_named(name: str) -> bool:
+        return norm(name) in autopay_keys or name.upper().endswith(" CC")
 
     # A name that is ever a debt payment (Debt category or an APR in the note) is a debt every month.
     debt_names = {
@@ -176,6 +233,20 @@ def build_plan(path: Path, year: int | None = None) -> Plan:
         for r in rs
         if r.section == "expense" and (r.category.casefold() == "debt" or _APR.search(r.note))
     }
+    # Every card, known before any Pay From becomes a checking account, so an
+    # expense paid from a debt row's card doesn't also make a checking of that name.
+    card_keys = autopay_keys | {
+        norm(r.name)
+        for rs in by_month.values()
+        for r in rs
+        if r.section == "expense" and r.name.casefold() in debt_names and card_named(r.name)
+    }
+    checking: dict[str, Item] = {}
+    items: dict[tuple[str, str, int], Item] = {}
+    cards: dict[str, Item] = {}
+
+    def is_card(row: Row) -> bool:
+        return norm(row.name) in card_keys or card_named(row.name)
 
     for month, rows in by_month.items():
         seen: dict[tuple[str, str], int] = {}
@@ -189,8 +260,6 @@ def build_plan(path: Path, year: int | None = None) -> Plan:
                     kind = "expense"
             else:
                 kind = row.section if row.section == "income" else "expense"
-            if kind == "loan" and row.amount == 0:
-                continue  # $0 payment: paid off / skipped this month
             nkey = norm(row.name) if kind == "card" else row.name.casefold()
             n = seen.get((kind, nkey), 0) + 1
             seen[(kind, nkey)] = n
@@ -204,16 +273,38 @@ def build_plan(path: Path, year: int | None = None) -> Plan:
             item.pay_key = norm(row.pay) if row.pay else ""
 
     # Cards only billed to (autopay "Pay From") but never paid in the table.
-    for key in sorted(card_keys - set(cards)):
+    for key in sorted(autopay_keys - set(cards)):
         name = next(r.pay for rs in by_month.values() for r in rs if r.section == "autopay" and norm(r.pay) == key)
         cards[key] = items[("card", key, 1)] = Item("card", name)
     if not checking:
         checking["checking"] = Item("checking", "Checking")
     ordered = list(checking.values()) + [i for i in items.values() if i.kind == "card"]
     for item in items.values():
-        if item.kind != "card":
+        if item.kind == "loan":
+            # An account is one entity for its whole life: a gap is a $0 month, not a second loan.
+            loan = _loan_span(item, months)
+            if loan is not None:
+                ordered.append(loan)
+        elif item.kind != "card":
             ordered.extend(_split_runs(item, months))
-    return Plan(months[0], months[-1], ordered)
+    return Plan(months[0], months[-1], ordered, tuple(reason for _m, reason in sorted(skipped)))
+
+
+def _loan_span(item: Item, months: list[str]) -> Item | None:
+    """A loan from its first to its last paid month, with $0 in the months between.
+
+    ``item`` is the loan as read; ``months`` every month sheet in order. Leading
+    and trailing $0 months (not started yet / paid off) are left out. Returns
+    None when the loan is never paid.
+    """
+    paid = [m for m in months if m in item.months and item.months[m].amount > 0]
+    if not paid:
+        return None
+    span = months[months.index(paid[0]): months.index(paid[-1]) + 1]
+    out = Item(item.kind, item.name, pay_key=item.pay_key)
+    for month in span:
+        out.months[month] = item.months.get(month) or Row("expense", item.name, 0)
+    return out
 
 
 def _split_runs(item: Item, months: list[str]) -> list[Item]:
@@ -230,7 +321,26 @@ def _split_runs(item: Item, months: list[str]) -> list[Item]:
 
 
 def apply_plan(store: Store, plan: Plan) -> dict[str, int]:
-    """Create the entities. Existing entities with the same name and kind are reused, not duplicated."""
+    """Create the plan's entities, all or nothing.
+
+    ``store`` is the database to add to; ``plan`` comes from :func:`build_plan`.
+    Existing entities with the same name and kind are reused, not duplicated.
+    Each add commits, so on any failure every table is put back as it was
+    before and the error propagates. Returns counts of created and reused items.
+    """
+    conn = store.conn
+    before = capture(conn)
+    try:
+        counts = _apply(store, plan)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        restore(conn, before)
+        raise
+    return counts
+
+
+def _apply(store: Store, plan: Plan) -> dict[str, int]:
     types = {}
     for t in store.types():
         if t.kind in ("expense", "income") and t.frequency != "monthly":
@@ -304,5 +414,4 @@ def apply_plan(store: Store, plan: Plan) -> dict[str, int]:
                      note = COALESCE(excluded.note, month_entries.note)""",
                 (ent_id, month, paid, note),
             )
-    store.conn.commit()
     return counts

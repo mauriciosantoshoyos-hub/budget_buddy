@@ -11,7 +11,8 @@ from typing import Any, Literal
 
 from budgetbuddy.errors import BudgetError, ValidationError
 from budgetbuddy.model import KINDS, Store
-from budgetbuddy.months import parse_month
+from budgetbuddy.months import YEAR_MAX, YEAR_MIN, parse_month
+from budgetbuddy.undo import capture, restore
 from tkui import TooltipManager, scrollable
 
 
@@ -21,9 +22,18 @@ def bind_dialog_keys(win: tk.Toplevel, on_save: Callable[[], None], on_cancel: C
     ``Enter`` activates a focused button and, in an Entry / Combobox /
     Spinbox, moves to the next field. In a Text widget it inserts a newline.
     """
+    def save_key(_event=None) -> str:
+        on_save()
+        return "break"
+
     win.bind("<Escape>", lambda e: (on_cancel(), "break")[1])
-    win.bind("<Control-Return>", lambda e: (on_save(), "break")[1])
-    win.bind("<Control-KP_Enter>", lambda e: (on_save(), "break")[1])
+    win.bind("<Control-Return>", save_key)
+    win.bind("<Control-KP_Enter>", save_key)
+    # A Text's own Return binding runs before the dialog's and would add a
+    # newline first, so Text widgets get Ctrl+Enter on themselves.
+    for text in _descendants(win, "Text"):
+        text.bind("<Control-Return>", save_key)
+        text.bind("<Control-KP_Enter>", save_key)
 
     def on_enter(event):
         w = event.widget
@@ -45,6 +55,16 @@ def bind_dialog_keys(win: tk.Toplevel, on_save: Callable[[], None], on_cancel: C
 
     win.bind("<Return>", on_enter)
     win.bind("<KP_Enter>", on_enter)
+
+
+def _descendants(widget: tk.Misc, cls: str) -> list[tk.Misc]:
+    """Every widget of Tk class ``cls`` inside ``widget`` (any depth)."""
+    found: list[tk.Misc] = []
+    for child in widget.winfo_children():
+        if child.winfo_class() == cls:
+            found.append(child)
+        found.extend(_descendants(child, cls))
+    return found
 
 
 def wheel_scroll(widget: tk.Misc, target) -> None:
@@ -253,10 +273,29 @@ def begin_modal(win: tk.Toplevel, parent: tk.Misc | None = None) -> None:
         pass
 
 
+def _grab_holder(widget: tk.Misc) -> tk.Misc | None:
+    try:
+        return widget.grab_current()
+    except (tk.TclError, KeyError):
+        return None
+
+
 def wait_modal(parent: tk.Misc, win: tk.Toplevel) -> None:
+    """Show ``win`` modal over ``parent`` and wait until it closes.
+
+    ``parent`` is the window it came from. Afterwards focus goes back where
+    it was, and a dialog that held the grab (``win`` opened from another
+    dialog) gets it back, since Tk doesn't restore it by itself.
+    """
     invoker = parent.focus_get()
+    previous = _grab_holder(parent)
     begin_modal(win, parent)
     parent.wait_window(win)
+    try:
+        if previous is not None and previous.winfo_exists():
+            previous.grab_set()
+    except tk.TclError:
+        pass
     try:
         if invoker is not None and invoker.winfo_exists():
             invoker.focus_set()
@@ -312,7 +351,16 @@ def first_run_month(parent: tk.Tk, appearance, initial: str | None = None) -> st
     return result["month"]
 
 
-def types_dialog(parent: tk.Misc, store: Store, appearance, on_saved: Callable[[], None] | None = None) -> None:
+def types_dialog(parent: tk.Misc, store: Store, appearance, on_saved: Callable[[], None] | None = None) -> bool:
+    """The Types dialog (§4.0): add, rename or remove types, then Save or Cancel.
+
+    ``store`` holds the types; ``on_saved`` redraws the screen after each
+    change and after a Cancel. Add / Rename / Remove show at once; Cancel or
+    Escape puts every table back as it was when the dialog opened (§5.2).
+    Returns True when the dialog was closed with Save.
+    """
+    opened = capture(store.conn)
+    result = {"saved": False}
     win = tk.Toplevel(parent)
     win.title("Types")
     appearance.style_widget(win)
@@ -395,24 +443,102 @@ def types_dialog(parent: tk.Misc, store: Store, appearance, on_saved: Callable[[
     btn_add = ttk.Button(btns, text="Add", command=add)
     btn_rename = ttk.Button(btns, text="Rename", command=rename)
     btn_remove = ttk.Button(btns, text="Remove", command=remove)
-    btn_close = ttk.Button(btns, text="Close", command=win.destroy)
+    def save() -> None:
+        result["saved"] = True
+        win.destroy()
+
+    def cancel() -> None:
+        if capture(store.conn) != opened:
+            restore(store.conn, opened)
+            if on_saved:
+                on_saved()
+        win.destroy()
+
+    btn_cancel = ttk.Button(btns, text="Cancel", command=cancel)
+    btn_save = ttk.Button(btns, text="Save", command=save)
     btn_add.pack(side="left")
     btn_rename.pack(side="left", padx=6)
     btn_remove.pack(side="left")
-    btn_close.pack(side="right")
+    btn_cancel.pack(side="right")
+    btn_save.pack(side="right", padx=8)
     attach_dialog_tips(
         win,
         [
             (btn_add, "Add a type from the form."),
             (btn_rename, "Rename the selected type."),
             (btn_remove, "Remove the selected type if unused."),
-            (btn_close, "Close (Escape)."),
+            (btn_save, "Keep the changes (Ctrl+Enter)."),
+            (btn_cancel, "Discard every change made in this dialog (Escape)."),
         ],
     )
-    bind_dialog_keys(win, lambda: None, win.destroy)
+    bind_dialog_keys(win, save, cancel)
+    win.protocol("WM_DELETE_WINDOW", cancel)
     refresh()
     bound_toplevel(win, 640, 480)
     wait_modal(parent, win)
+    return result["saved"]
+
+
+def ask_year(parent: tk.Misc, appearance, path: str | Path) -> int | None:
+    """Ask which year a budget spreadsheet is for (its file name has none).
+
+    ``path`` is the chosen file, named in the question. The field starts
+    empty: the app never guesses from the clock (§1.1). Returns the year
+    (1900–2999), or None when cancelled.
+    """
+    result: dict[str, int | None] = {"year": None}
+    win = tk.Toplevel(parent)
+    win.title("Spreadsheet year")
+    appearance.style_widget(win)
+    win.transient(parent)  # type: ignore[arg-type]
+    frm = ttk.Frame(win, padding=16)
+    frm.pack(fill="both", expand=True)
+    ttk.Label(
+        frm, text=f"Which year is {Path(path).name} for?", wraplength=380, justify="left"
+    ).pack(anchor="w")
+    ttk.Label(frm, text="YYYY (its file name has no year)", style="Muted.TLabel").pack(anchor="w", pady=(0, 6))
+    var = tk.StringVar(value="")
+    entry = ttk.Entry(frm, textvariable=var, width=8)
+    entry.pack(anchor="w")
+    entry.focus_set()
+    err = ttk.Label(frm, text="", style="Danger.TLabel")
+    err.pack(anchor="w", pady=6)
+
+    def save() -> None:
+        year = parse_year(var.get())
+        if year is None:
+            err.configure(text=f"Year must be {YEAR_MIN}–{YEAR_MAX}.")
+            return
+        result["year"] = year
+        win.destroy()
+
+    btns = ttk.Frame(frm)
+    btns.pack(fill="x", pady=(8, 0))
+    btn_cancel = ttk.Button(btns, text="Cancel", command=win.destroy)
+    btn_save = ttk.Button(btns, text="Import", command=save)
+    btn_cancel.pack(side="right")
+    btn_save.pack(side="right", padx=8)
+    attach_dialog_tips(
+        win,
+        [
+            (entry, "Year of the month sheets, e.g. 2026."),
+            (btn_save, "Read the spreadsheet for this year (Ctrl+Enter)."),
+            (btn_cancel, "Cancel (Escape)."),
+        ],
+    )
+    bind_dialog_keys(win, save, win.destroy)
+    bound_toplevel(win, 420, 220)
+    wait_modal(parent, win)
+    return result["year"]
+
+
+def parse_year(text: str) -> int | None:
+    """A typed year as a number, or None unless it is 1900–2999 (§4.0d)."""
+    raw = text.strip()
+    if len(raw) != 4 or not raw.isdigit():
+        return None
+    year = int(raw)
+    return year if YEAR_MIN <= year <= YEAR_MAX else None
 
 
 def restore_backup_dialog(parent: tk.Misc, backups: list[dict[str, Any]], appearance) -> int | None:
@@ -446,7 +572,7 @@ def restore_backup_dialog(parent: tk.Misc, backups: list[dict[str, Any]], appear
             return
         if not messagebox.askokcancel(
             "Restore backup",
-            "Restoring replaces the database. This cannot be undone. A backup of the current database is made first when it passes a integrity check.",
+            "Restoring replaces the database. This cannot be undone. A backup of the current database is made first when it passes an integrity check.",
             parent=win,
         ):
             return
@@ -503,7 +629,7 @@ def confirm_import(parent: tk.Misc, *, rotated: bool) -> bool:
     extra = (
         "A backup of the current database is made first."
         if rotated
-        else "The current database failed a integrity check, so it will not be backed up."
+        else "The current database failed an integrity check, so it will not be backed up."
     )
     return messagebox.askokcancel(
         "Import JSON",

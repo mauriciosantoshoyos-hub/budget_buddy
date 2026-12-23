@@ -28,6 +28,7 @@ from budgetbuddy.money import format_money
 from budgetbuddy.prefs import MAX_TEXT_SIZE, MIN_TEXT_SIZE, save_prefs
 from budgetbuddy.ui.appearance import Appearance
 from budgetbuddy.ui.dialogs import (
+    ask_year,
     confirm_import,
     first_run_month,
     pick_export_path,
@@ -48,11 +49,35 @@ from tkui import (
     TooltipManager,
     ensure_dpi_awareness,
     header_bar,
+    scrollable,
 )
-from tkui import theme as _tkui_theme
 
-# §5.1a: text size runs 8–32 pt; the vendored tkui defaults to a 22 pt ceiling.
-_tkui_theme.MIN_SIZE, _tkui_theme.MAX_SIZE = MIN_TEXT_SIZE, MAX_TEXT_SIZE
+
+def skipped_text(skipped: tuple[str, ...], limit: int = 8) -> str:
+    """The import confirmation's list of spreadsheet rows that won't be added.
+
+    ``skipped`` holds one reason per row; ``limit`` caps how many are listed.
+    Returns "" when nothing is skipped, else a paragraph to append.
+    """
+    if not skipped:
+        return ""
+    lines = "\n".join(f"• {reason}" for reason in skipped[:limit])
+    more = f"\n… and {len(skipped) - limit} more" if len(skipped) > limit else ""
+    return f"\n\nNot added ({len(skipped)} rows):\n{lines}{more}"
+
+
+def audit_setting_texts(settings: dict) -> dict[str, str]:
+    """The Settings tab's audit fields as they are shown for editing.
+
+    ``settings`` is the stored settings row (``Store.settings()``). Returns
+    field key -> text, the same text a save compares against.
+    """
+    return {
+        "match_window_days": str(settings["match_window_days"]),
+        "tolerance_pct": str(settings["tolerance_pct"]),
+        "tolerance_abs": format_money(int(settings["tolerance_abs"])).replace("$", ""),
+        "stale_months": str(settings["stale_months"]),
+    }
 
 
 def _focus_is_entry(widget: tk.Misc | None) -> bool:
@@ -71,10 +96,12 @@ class MainWindow:
         self.store = Store(conn)
         self.undo = UndoStack()
         theme = prefs.get("theme") or "house-light"
+        # §5.1a: text size runs 8–32 pt; the vendored tkui defaults to a 22 pt ceiling.
+        bounds = {"min_size": MIN_TEXT_SIZE, "max_size": MAX_TEXT_SIZE}
         try:
-            self.manager = ThemeManager(root, theme=theme, size=11)
+            self.manager = ThemeManager(root, theme=theme, size=11, **bounds)
         except KeyError:
-            self.manager = ThemeManager(root, theme="house-light", size=11)
+            self.manager = ThemeManager(root, theme="house-light", size=11, **bounds)
         self.appearance = Appearance(self.manager)
         self.tooltips = TooltipManager(root)
         self.selected_month = prefs.get("last_viewed_month")
@@ -111,15 +138,17 @@ class MainWindow:
         self.month_pane = MonthPane(self)
         self.proj_pane = ProjPane(self)
         self._bind_keys()
+        # Subscribe first so the saved size's apply re-fits the Month columns.
+        self.manager.subscribe(self._on_tkui_colors)
         saved = int(self.prefs.get("text_size") or 11)
         self.manager.apply(size=saved)
         self._sync_size_buttons()
-        self.manager.subscribe(self._on_tkui_colors)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     def _build_settings(self) -> None:
-        inner = ttk.Frame(self.settings_tab)
-        inner.pack(fill="both", expand=True)
+        # §5.1a: the Settings tab scrolls when large text makes it taller than the window.
+        outer, inner = scrollable(self.settings_tab, bg_key="bg")
+        outer.pack(fill="both", expand=True)
         ttk.Label(inner, text="Theme and text size are in the header (dropdown, A− / A+ / Reset).").pack(anchor="w", pady=(0, 8))
         ttk.Label(inner, text="GnuCash book path").pack(anchor="w", pady=(8, 0))
         self.book_var = tk.StringVar(value=self.store.settings().get("gnucash_book") or "")
@@ -183,12 +212,12 @@ class MainWindow:
         box = ttk.Frame(inner)
         box.pack(anchor="w", pady=(10, 4), fill="x")
         ttk.Label(box, text="Audit", font=self.appearance.fonts["heading"]).grid(row=0, column=0, columnspan=4, sticky="w")
-        cur = self.store.settings()
+        cur = audit_setting_texts(self.store.settings())
         fields = (
-            ("match_window_days", "Match window (days)", str(cur["match_window_days"]), "Days either side of the due date a GnuCash transaction can match (0–31)."),
-            ("tolerance_pct", "Tolerance %", str(cur["tolerance_pct"]), "Amount drift only beyond max(this % of the amount, the $ below). 0–100."),
-            ("tolerance_abs", "Tolerance $", format_money(int(cur["tolerance_abs"])).replace("$", ""), "Minimum drift in dollars before it's reported."),
-            ("stale_months", "Stale months", str(cur["stale_months"]), "Flag a monthly item with no GnuCash match in this many months (1–24)."),
+            ("match_window_days", "Match window (days)", cur["match_window_days"], "Days either side of the due date a GnuCash transaction can match (0–31)."),
+            ("tolerance_pct", "Tolerance %", cur["tolerance_pct"], "Amount drift only beyond max(this % of the amount, the $ below). 0–100."),
+            ("tolerance_abs", "Tolerance $", cur["tolerance_abs"], "Minimum drift in dollars before it's reported."),
+            ("stale_months", "Stale months", cur["stale_months"], "Flag a monthly item with no GnuCash match in this many months (1–24)."),
         )
         self._settings_err = ttk.Label(box, text="", style="Danger.TLabel")
         self._settings_vars = {}
@@ -203,6 +232,20 @@ class MainWindow:
             ent.bind("<FocusOut>", lambda e, k=key: self._save_audit_setting(k))
             self.tooltips.attach(ent, tip)
         self._settings_err.grid(row=3, column=0, columnspan=4, sticky="w")
+
+    def _reload_settings(self) -> None:
+        """Show the stored Settings again after the data was replaced (§5.1).
+
+        Each field's "last saved" text is reset too, so a value typed after a
+        JSON import, Reset or Restore is compared with what is stored now.
+        """
+        stored = self.store.settings()
+        for key, text in audit_setting_texts(stored).items():
+            var, _last = self._settings_vars[key]
+            var.set(text)
+            self._settings_vars[key] = (var, text)
+        self._settings_err.configure(text="")
+        self.book_var.set(stored.get("gnucash_book") or "")
 
     def _save_audit_setting(self, key: str) -> None:
         var, last = self._settings_vars[key]
@@ -378,7 +421,7 @@ class MainWindow:
         self._data_replaced()
 
     def _import_sheet(self) -> None:
-        from budgetbuddy.sheet_import import apply_plan, build_plan
+        from budgetbuddy.sheet_import import apply_plan, build_plan, year_from_name
 
         path = filedialog.askopenfilename(
             parent=self.root,
@@ -387,8 +430,14 @@ class MainWindow:
         )
         if not path:
             return
+        # §1.1: never fall back to the clock's year; ask when the name has none.
+        year = year_from_name(path)
+        if year is None:
+            year = ask_year(self.root, self.appearance, path)
+            if year is None:
+                return
         try:
-            plan = build_plan(path)
+            plan = build_plan(path, year)
         except BudgetError as exc:
             messagebox.showerror(APP_NAME, str(exc), parent=self.root)
             return
@@ -400,18 +449,25 @@ class MainWindow:
             APP_NAME,
             f"Add {len(plan.items)} items from {plan.first} to {plan.last} ({summary})?\n\n"
             "Items whose name already exists are kept as they are. A backup is made first. "
-            "Balances aren't in the spreadsheet: set them with Edit afterwards.",
+            "Balances aren't in the spreadsheet: set them with Edit afterwards."
+            + skipped_text(plan.skipped),
             parent=self.root,
         ):
             return
         try:
             if quick_check(self.conn):
                 rotate_backups(self.conn)
+            # apply_plan puts every table back as it was when it fails part-way.
             counts = apply_plan(self.store, plan)
-        except Exception as exc:  # noqa: BLE001 - roll back any failure, then report it
+        except Exception as exc:  # noqa: BLE001 - nothing was kept; report it
             self.conn.rollback()
-            self._fail(exc)
+            self.month_pane.refresh()
+            if isinstance(exc, BudgetError):
+                messagebox.showerror(APP_NAME, str(exc), parent=self.root)
+            else:
+                self._fail(exc)
             return
+        # Like JSON import, a spreadsheet import isn't an undo step (a backup is made instead).
         self.undo.clear()
         self.month_pane.audit.clear()
         moved = ""
@@ -431,7 +487,8 @@ class MainWindow:
         )
 
     def _data_replaced(self) -> None:
-        """JSON import / Restore backup: clear findings and redraw everything (§6.4)."""
+        """JSON import / Reset / Restore backup: clear findings and redraw everything (§6.4)."""
+        self._reload_settings()
         self.month_pane.audit.clear()
         self.month_pane._fill_months()
         self.month_pane.refresh()
@@ -508,33 +565,42 @@ class MainWindow:
         root.bind_all("<Control-N>", lambda e: self._month_add())
         root.bind_all("<Alt-Left>", lambda e: self._month_step(-1))
         root.bind_all("<Alt-Right>", lambda e: self._month_step(1))
+        root.bind_all("<Control-Shift-KeyPress-A>", lambda e: self._toggle_audit())
+        root.bind_all("<Control-Shift-KeyPress-a>", lambda e: self._toggle_audit())
+
+    def _on_month_tab(self) -> bool:
+        return self.notebook.index("current") == 0
 
     def _month_add(self):
-        if self._typing() or self._modal_open():
-            return "break"
-        if str(self.notebook.index("current")) != "0" and self.notebook.index(self.notebook.select()) != 0:
+        if self._typing() or self._modal_open() or not self._on_month_tab():
             return "break"
         self.month_pane.add()
         return "break"
 
     def _month_step(self, delta: int):
-        if self._typing() or self._modal_open():
+        # §5.1b: Alt+←/→ are Month-tab keys.
+        if self._typing() or self._modal_open() or not self._on_month_tab():
             return "break"
         self.month_pane._step(delta)
+        return "break"
+
+    def _toggle_audit(self):
+        """Ctrl+Shift+A: collapse / expand the audit panel (§5.1, §5.1b)."""
+        if self._typing() or self._modal_open() or not self._on_month_tab():
+            return "break"
+        self.month_pane.toggle_audit()
         return "break"
 
     def _typing(self) -> bool:
         return _focus_is_entry(self.root.focus_get())
 
     def _modal_open(self) -> bool:
-        for child in self.root.winfo_children():
-            if isinstance(child, tk.Toplevel) and child.winfo_exists():
-                try:
-                    if child.grab_current() == str(child) or child.grab_status() == "local":
-                        return True
-                except tk.TclError:
-                    continue
-        return False
+        # Every modal dialog holds the grab (dialogs.begin_modal), nested ones included.
+        try:
+            return self.root.grab_current() is not None
+        except (tk.TclError, KeyError):
+            # A grab on a window tkinter doesn't know (e.g. a native message box).
+            return True
 
     def _on_undo(self, _event=None):
         if self._typing() or self._modal_open():

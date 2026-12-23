@@ -209,7 +209,9 @@ def deactivate_dialog(parent: tk.Misc, store: Store, entity: Entity, month: str,
 
     def save() -> None:
         try:
-            store.update_entity(entity.id, {"end_month": var.get().strip()}, selected_month=month)
+            # A blank end month would clear end_month, i.e. reactivate: refuse it here.
+            end = parse_month(var.get().strip())
+            store.update_entity(entity.id, {"end_month": end}, selected_month=month)
         except ValidationError as exc:
             warn.configure(text=str(exc))
             return
@@ -463,13 +465,20 @@ def entity_dialog(
         from budgetbuddy.monthview import card_charges_total
 
         auto = card_charges_total(store, entity.id, month) if entity else 0
-        money_entry(
+        pay_var = money_entry(
             "Payment",
             "amount",
             amount_now,
             hint=f"blank = Auto ({format_money(auto)} this month)",
             tip="Override from this month on. Clear it to go back to Auto (pay the month's card charges).",
         )
+        # §4.1: Reset to auto clears the field; the NULL row is written on Save.
+        reset_btn = ttk.Button(body, text="Reset to auto", command=lambda: pay_var.set(""))
+        reset_btn.grid(row=grid_row[0], column=1, sticky="w", pady=(0, 4))
+        if amount_now is None:
+            reset_btn.state(["disabled"])  # already on Auto at the selected month
+        tips.append((reset_btn, "Go back to Auto (pay the month's card charges) from this month on."))
+        grid_row[0] += 1
     if kind == "loan":
         money_entry("Payment", "amount", amount_now, hint="per month", tip="Monthly payment from this month on.")
         entry("Pay off by", "target_month", val("target_month", ""), hint="YYYY-MM, optional",

@@ -69,7 +69,10 @@ class Worker:
                 callback, args = self.queue.get_nowait()
             except queue.Empty:
                 break
-            callback(*args)
+            try:
+                callback(*args)
+            except Exception as exc:  # noqa: BLE001 - one bad callback must not stop delivery
+                self.root.report_callback_exception(type(exc), exc, exc.__traceback__)
         if not self.closed:
             self._poll_id = self.root.after(self.interval, self._poll)
 

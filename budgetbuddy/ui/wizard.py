@@ -18,11 +18,13 @@ from budgetbuddy.ui.dialogs import (
 )
 from budgetbuddy.wizard import (
     GNUCASH_KIND,
+    account_choices,
     account_summary,
     debt_defaults,
     import_book_accounts,
     import_recurring,
     linked_account_guids,
+    linked_choice,
 )
 
 
@@ -232,10 +234,16 @@ def _step1_details(host, win, book, month: str, picked) -> None:
     """
     for child in win.winfo_children():
         child.destroy()
+    win.unbind("<Control-a>")  # step 1's Select all: its table is gone
+    settings = host.store.settings()
+    tolerance = {"pct": str(settings["tolerance_pct"]), "abs_cents": int(settings["tolerance_abs"])}
     body, buttons = dialog_shell(win, host.appearance)
     ttk.Label(
         body,
-        text=f"Step 1 — cards and loans need APR, due day and Pay from. Pre-filled from the last payment before {month}.",
+        text=(
+            "Step 1 — cards and loans need APR, due day and Pay from. Pre-filled from the book: "
+            f"a card from its last payment before {month}, a loan from its monthly payment."
+        ),
         wraplength=780,
     ).grid(row=0, column=0, columnspan=6, sticky="w", pady=(0, 10))
     # Pay-from choices: checking entities in range + BANK rows ticked in step 1.
@@ -250,7 +258,7 @@ def _step1_details(host, win, book, month: str, picked) -> None:
     rows = {}
     for r, acc in enumerate([a for a in picked if a.account_type != "BANK"], start=2):
         kind = GNUCASH_KIND[acc.account_type]
-        d = debt_defaults(book, acc.guid, month)
+        d = debt_defaults(book, acc.guid, month, kind=kind, **tolerance)
         ttk.Label(body, text=acc.name).grid(row=r, column=0, sticky="w", padx=4, pady=2)
         ttk.Label(body, text=kind).grid(row=r, column=1, sticky="w", padx=4)
         apr = ttk.Entry(body, width=8)
@@ -347,22 +355,62 @@ def _step2(host, win, book, month: str, accounts_created) -> None:
             ("kind", "Kind", 90),
             ("freq", "Frequency", 100),
             ("amount", "Amount", 110),
+            ("account", "Pay from / Deposit to", 220),
         ),
     )
     card.grid(row=2, column=0, sticky="nsew", pady=8)
     by_iid = {}
     ticked: set[str] = set()
+    names = {e.id: e.name for e in host.store.entities()}
+    # Pay from / Deposit to per row: the linked entity, else the user must pick (§6.2).
+    picks: dict[str, int | None] = {}
     for idx, cand in enumerate(candidates):
         iid = str(idx)
         by_iid[iid] = cand
+        picks[iid] = linked_choice(host.store, month, cand)
         tree.insert(
             "",
             "end",
             iid=iid,
-            values=("☐", cand.name, cand.kind, cand.frequency, format_money(cand.amount)),
+            values=(
+                "☐", cand.name, cand.kind, cand.frequency, format_money(cand.amount),
+                names.get(picks[iid], "") if picks[iid] is not None else "— pick —",
+            ),
         )
     _lock_columns(tree)
     _bind_row_toggle(tree, ticked)
+    pick_bar = ttk.Frame(frm)
+    pick_bar.grid(row=3, column=0, sticky="ew", pady=(0, 4))
+    pick_label = ttk.Label(pick_bar, text="Pay from / Deposit to for the selected row:")
+    pick_label.pack(side="left")
+    pick_box = ttk.Combobox(pick_bar, state="readonly", width=32)
+    pick_box.pack(side="left", padx=6)
+    pick_ids: list[int] = []
+
+    def show_pick(_event=None) -> None:
+        sel = tree.selection()
+        if not sel:
+            return
+        cand = by_iid[sel[0]]
+        options = account_choices(host.store, month, cand.kind)
+        pick_ids[:] = [e.id for e in options]
+        pick_box.configure(values=[e.name for e in options])
+        pick_label.configure(text=f"{'Pay from' if cand.kind == 'expense' else 'Deposit to'} for {cand.name}:")
+        current = picks.get(sel[0])
+        if current in pick_ids:
+            pick_box.current(pick_ids.index(current))
+        else:
+            pick_box.set("")
+
+    def set_pick(_event=None) -> None:
+        sel = tree.selection()
+        if not sel or pick_box.current() < 0:
+            return
+        picks[sel[0]] = pick_ids[pick_box.current()]
+        tree.set(sel[0], "account", names.get(picks[sel[0]], ""))
+
+    tree.bind("<<TreeviewSelect>>", show_pick, add="+")
+    pick_box.bind("<<ComboboxSelected>>", set_pick)
     btn_all = ttk.Button(actions, text="Select all", command=lambda: _select_all(tree, ticked))
     btn_none = ttk.Button(actions, text="Deselect all", command=lambda: _deselect_all(tree, ticked))
     btn_all.pack(side="left")
@@ -371,12 +419,17 @@ def _step2(host, win, book, month: str, accounts_created) -> None:
     tips.attach(btn_all, "Tick every recurring item.")
     tips.attach(btn_none, "Clear every tick.")
     err = ttk.Label(frm, text="" if candidates else "No recurring items found in that window.")
-    err.grid(row=3, column=0, sticky="ew")
+    err.grid(row=4, column=0, sticky="ew")
 
     def finish(skip: bool = False) -> None:
+        rows = [] if skip else sorted(ticked, key=int)
+        missing = [by_iid[i].name for i in rows if picks.get(i) is None]
+        if missing:
+            err.configure(text="Pick Pay from / Deposit to (below the list) for: " + ", ".join(missing) + ".")
+            return
         try:
-            chosen = [] if skip else [by_iid[i] for i in ticked]
-            created = import_recurring(host.store, book, month, chosen)
+            chosen = [by_iid[i] for i in rows]
+            created = import_recurring(host.store, book, month, chosen, [picks[i] for i in rows])
         except ValidationError as exc:
             err.configure(text=str(exc))
             return
@@ -396,7 +449,7 @@ def _step2(host, win, book, month: str, accounts_created) -> None:
         win.destroy()
 
     btns = ttk.Frame(frm)
-    btns.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+    btns.grid(row=5, column=0, sticky="ew", pady=(8, 0))
     btn_skip = ttk.Button(btns, text="Skip", command=lambda: finish(skip=True))
     btn_cancel = ttk.Button(btns, text="Cancel", command=cancel)
     btn_import = ttk.Button(btns, text="Import", command=finish, style="Accent.TButton")

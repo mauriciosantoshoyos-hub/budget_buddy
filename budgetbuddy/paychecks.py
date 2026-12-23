@@ -126,8 +126,17 @@ def defaults(store: Store, ent: Entity, month: str) -> Plan:
 
 
 def _slot_count(store: Store, plan: Plan, days: dict[str, list[int]]) -> tuple[int, int]:
-    """(slots the plan needs, slots to touch including old ones from the first month on)."""
+    """(slots the plan needs, slots to touch including old ones from the first month on).
+
+    Raises ``ValidationError`` when a month would need more than ``MAX_SLOTS``
+    rows: ``<name> 10`` and up aren't recognised as slots, so re-runs could
+    never end them.
+    """
     need = max(len(d) for d in days.values())
+    if need > MAX_SLOTS:
+        raise ValidationError(
+            f"Too many paychecks: a month would get {need} (at most {MAX_SLOTS}). Use more days between paychecks."
+        )
     start = month_of(plan.first)
     touch = need
     for i in range(need + 1, MAX_SLOTS + 1):

@@ -7,7 +7,7 @@ import re
 
 from budgetbuddy.errors import ValidationError
 
-MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
+MONTH_RE = re.compile(r"^([0-9]{4})-([0-9]{2})$")  # [0-9], not \d: \d also matches non-ASCII digits
 YEAR_MIN = 1900
 YEAR_MAX = 2999
 FIRST_MONTH = f"{YEAR_MIN:04d}-01"
