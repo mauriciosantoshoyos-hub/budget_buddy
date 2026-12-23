@@ -48,6 +48,8 @@ class Payoff:
     months_left: int | None = None  # payments until payoff; None if never / ended
     start_balance: int = 0  # balance as entered, on day 1 of its as-of month (§7 Payoff)
     end_balance: int = 0  # balance at the end of the horizon's last day (§7 Payoff)
+    avg_paid: int = 0  # average payment really made per due day until payoff (§7 Payoff)
+    payment_changes: bool = False  # the set payment differs on a later due day before payoff
 
 
 @dataclass
@@ -177,7 +179,8 @@ def _simulate(store, entities, start, count, *, chart_count=0, collect_warnings=
                     bal-=pay; led.debt_paid+=pay
                     if paid is not None: paid[e.id,m]=pay
                 debts[e.id]=bal; prev_due[e.id]=bal
-                payoffdata[e.id].append((m,bal, payments[e.id,m],interest,charges.get((e.id,m),0)))
+                made=pay if e.end_month is None or m<=e.end_month else 0
+                payoffdata[e.id].append((m,bal, payments[e.id,m],interest,charges.get((e.id,m),0),made))
             for e in entities:
                 if e.kind=='card' and m>=e.start_month and e.card_limit and debts.get(e.id,0)>e.card_limit:
                     daily.setdefault(('over_limit',e.id),[]).append((dt,debts[e.id]))
@@ -242,6 +245,20 @@ def balance_at(store, ent: Entity, month: str) -> int | None:
     """``ent``'s balance on day 1 of ``month`` (carried forward from its as-of month)."""
     if ent.balance is None: return None
     return rolled_balances(store, month).get(ent.id, ent.balance)
+
+def _average_paid(rows: list[tuple]) -> int:
+    """Return the average payment really made per due day, in whole cents (half up).
+
+    Args:
+        rows: payoff-run rows up to payoff (or the whole run); index 5 is what was paid.
+
+    Returns:
+        0 for no rows. Shown beside the set payment so a payment that changes later in
+        the run (a later amount row, or Auto following card charges) still adds up (§7).
+    """
+    if not rows: return 0
+    total=sum(r[5] for r in rows)
+    return (2*total+len(rows))//(2*len(rows))
 
 def _group_monthly(records, kind):
     out=[]
@@ -354,5 +371,7 @@ def simulate(store: Store | ScratchStore, start_month: str, horizon: int, *, pay
             sim.payoff.append(Payoff(e.id,e.name,e.kind,bal,e.apr or '0',payment,text,
                                      rows[0][3] if rows else 0,
                                      None if text.startswith(('Never','>')) else sum(r[3] for r in upto),months_left,
-                                     start_balance=entered[e.id],end_balance=ending.get(e.id,bal)))
+                                     start_balance=entered[e.id],end_balance=ending.get(e.id,bal),
+                                     avg_paid=_average_paid(upto),
+                                     payment_changes=any(r[2]!=payment for r in upto)))
     return sim

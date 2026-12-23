@@ -131,6 +131,18 @@ class ProjectionTests(unittest.TestCase):
         # Start = entered (Jan), Current = carried to the projection start (Jan, Feb paid),
         # End = after the last day of the horizon (Mar, Apr paid).
         self.assertEqual((p.start_balance,p.balance,p.end_balance),(120000,80000,40000))
+    def test_payoff_average_paid_when_payment_changes(self):
+        c=self.checking(balance=1000000)
+        card=self.store.add_entity({'type_id':self._type('Credit Card').id,'name':'Card','start_month':'2026-01','balance':100000,'balance_as_of':'2026-01','apr':'12','due_day':15,'pay_from':c.id,'amount':10000})
+        self.store.set_amount(card.id,'2026-02',60000); self.conn.commit()
+        p=simulate(self.store,'2026-01',3).payoff[0]
+        # Jan: 1000 + 10.00 - 100 = 910.00; Feb: + 9.10 - 600 = 319.10; Mar: + 3.19, last 322.29 paid.
+        self.assertEqual((p.text,p.months_left,p.interest_total),('2026-03',3,1000+910+319))
+        self.assertEqual((p.payment,p.payment_changes),(10000,True))
+        self.assertEqual(p.avg_paid,34076)  # (100 + 600 + 322.29) / 3, half up
+        flat=self.store.add_entity({'type_id':self._type('Loan').id,'name':'Flat','start_month':'2026-01','balance':30000,'balance_as_of':'2026-01','apr':'0','due_day':1,'pay_from':c.id,'amount':10000})
+        q=next(x for x in simulate(self.store,'2026-01',3).payoff if x.entity_id==flat.id)
+        self.assertEqual((q.payment_changes,q.avg_paid,q.months_left),(False,10000,3))
     def test_payoff_never_has_no_interest_total(self):
         c=self.checking(balance=100000)
         self.store.add_entity({'type_id':self._type('Loan').id,'name':'Big','start_month':'2026-01','balance':1000000,'balance_as_of':'2026-01','apr':'12','due_day':1,'pay_from':c.id,'amount':5000})
