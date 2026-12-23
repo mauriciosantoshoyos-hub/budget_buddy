@@ -124,6 +124,13 @@ class ProjectionTests(unittest.TestCase):
         car=next(x for x in sim.payoff if x.name=='Car')
         self.assertEqual((car.months_left,car.interest_month),(3,1200))
         self.assertEqual(car.interest_total,1200+712+219)
+    def test_payoff_start_current_end_balances(self):
+        c=self.checking(balance=100000)
+        loan=self.store.add_entity({'type_id':self._type('Loan').id,'name':'Car','start_month':'2026-01','balance':120000,'balance_as_of':'2026-01','apr':'0','due_day':10,'pay_from':c.id,'amount':20000})
+        p=next(x for x in simulate(self.store,'2026-03',2).payoff if x.entity_id==loan.id)
+        # Start = entered (Jan), Current = carried to the projection start (Jan, Feb paid),
+        # End = after the last day of the horizon (Mar, Apr paid).
+        self.assertEqual((p.start_balance,p.balance,p.end_balance),(120000,80000,40000))
     def test_payoff_never_has_no_interest_total(self):
         c=self.checking(balance=100000)
         self.store.add_entity({'type_id':self._type('Loan').id,'name':'Big','start_month':'2026-01','balance':1000000,'balance_as_of':'2026-01','apr':'12','due_day':1,'pay_from':c.id,'amount':5000})

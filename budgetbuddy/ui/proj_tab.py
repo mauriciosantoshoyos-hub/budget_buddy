@@ -116,7 +116,9 @@ class ProjPane:
             lower,
             (
                 ("name", "Name", 150, "w"),
-                ("balance", "Balance", 110, "e"),
+                ("start_bal", "Start", 110, "e"),
+                ("balance", "Current", 110, "e"),
+                ("end_bal", "End", 110, "e"),
                 ("apr", "APR", 70, "e"),
                 ("payment", "Payment", 100, "e"),
                 ("payoff", "Payoff", 150, "w"),
@@ -127,7 +129,8 @@ class ProjPane:
         )
         host.tooltips.attach(
             self.payoff_tree,
-            "Months: payments left. Int./mo: interest in the first projected month. Total int.: interest "
+            "Start: balance as entered (as of its month). Current: balance at the projection start. "
+            "End: balance at the end of the horizon. Months: payments left. Int./mo: interest in the first projected month. Total int.: interest "
             "until the balance reaches $0 (— when it never does).",
         )
         pay_hold.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
@@ -214,7 +217,9 @@ class ProjPane:
                 "end",
                 values=(
                     p.name,
+                    format_money(p.start_balance),
                     format_money(p.balance),
+                    format_money(p.end_balance),
                     f"{p.apr}%",
                     "" if p.payment is None else format_money(p.payment),
                     p.text,

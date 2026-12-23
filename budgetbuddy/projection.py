@@ -46,6 +46,8 @@ class Payoff:
     interest_month: int = 0  # interest charged in the first projected month
     interest_total: int | None = 0  # interest until payoff / end month; None when it never pays off
     months_left: int | None = None  # payments until payoff; None if never / ended
+    start_balance: int = 0  # balance as entered, on day 1 of its as-of month (§7 Payoff)
+    end_balance: int = 0  # balance at the end of the horizon's last day (§7 Payoff)
 
 
 @dataclass
@@ -306,9 +308,12 @@ def simulate(store: Store | ScratchStore, start_month: str, horizon: int, *, pay
     # Start from balances carried forward to the projection start; a What-if balance edit is
     # the start balance as typed.
     rolled=rolled_balances(store,start,skip=getattr(store,'balances',{}))
+    # Keep the entered balances before carrying forward: the Payoff list shows them as Start.
+    entered={e.id:e.balance or 0 for e in entities}
     for e in entities:
         if e.id in rolled: e.balance=rolled[e.id]
-    points,daily,monthly,pdata,_amounts,charges,payments,ledger=_simulate(store,entities,start,horizon,chart_count=horizon,collect_warnings=True)
+    ending: dict[int,int]={}
+    points,daily,monthly,pdata,_amounts,charges,payments,ledger=_simulate(store,entities,start,horizon,chart_count=horizon,collect_warnings=True,final=ending)
     sim=Simulation(start,horizon,points,[],[],{e.id:e.name for e in entities if e.kind=='checking' and any(_in_range(e,_month_at(start,i)) for i in range(horizon))})
     sim.months=list(ledger.values())
     sim.start_checking=sum(e.balance or 0 for e in entities if e.kind=='checking' and _in_range(e,start))
@@ -348,5 +353,6 @@ def simulate(store: Store | ScratchStore, start_month: str, horizon: int, *, pay
             months_left=len(upto) if text[:1].isdigit() else None
             sim.payoff.append(Payoff(e.id,e.name,e.kind,bal,e.apr or '0',payment,text,
                                      rows[0][3] if rows else 0,
-                                     None if text.startswith(('Never','>')) else sum(r[3] for r in upto),months_left))
+                                     None if text.startswith(('Never','>')) else sum(r[3] for r in upto),months_left,
+                                     start_balance=entered[e.id],end_balance=ending.get(e.id,bal)))
     return sim
