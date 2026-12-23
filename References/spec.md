@@ -598,6 +598,8 @@ Files, following the XDG convention. Each base directory comes from `$XDG_DATA_H
 
 # **9\. Code layout**
 
+Calculations form a pure core: each takes a frozen snapshot of the data (`snapshot.load` reads the database once, in the shell) and returns new values; it never reads the database, the clock or global state, and never changes what it is given. The UI and the save/load code are the thin shell around it.
+
 ```
 budget/
   __main__.py      # start app
@@ -607,7 +609,8 @@ budget/
   prefs.py         # prefs.json (UI prefs)
   gnucash.py       # read-only book access, matching, recurring detection
   audit.py         # audit checks
-  projection.py    # simulation, payoff
+  snapshot.py      # frozen read-only copy of the database (BudgetData) for the pure core
+  projection.py    # simulation, payoff (pure: works on a snapshot)
   ui/
     main.py        # window, treeview, tabs
     dialogs.py     # add/edit entity, notes, what-if, types, wizard

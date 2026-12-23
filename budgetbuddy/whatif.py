@@ -1,22 +1,27 @@
-"""What-if scratch edits for the Projections tab (§7)."""
+"""What-if scratch edits for the Projections tab (§7).
+
+``rows``, ``parse_cell`` and ``scratch`` are pure (they work on a snapshot);
+``apply`` is the shell step that writes the edits to the database.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from budgetbuddy.errors import ValidationError
 from budgetbuddy.model import Store
 from budgetbuddy.money import format_money, parse_money
 from budgetbuddy.projection import (
-    ScratchStore,
     _in_range,
     _month_at,
     _shown,
     rolled_balances,
 )
+from budgetbuddy.snapshot import BudgetData, amount_in_effect, with_edits
 
 
-@dataclass
+@dataclass(frozen=True)
 class WhatIfRow:
     entity_id: int
     name: str
@@ -39,23 +44,32 @@ class WhatIfRow:
         return format_money(v)
 
 
-def rows(store: Store, start: str, horizon: int) -> list[WhatIfRow]:
-    """Every entity shown and every account in range in some month of the horizon."""
+def rows(data: BudgetData, start: str, horizon: int) -> list[WhatIfRow]:
+    """Return the What-if rows: every entity shown and every account in range in the horizon.
+
+    Args:
+        data: the saved data.
+        start: the projection start; amounts and balances are taken at
+            ``max(start, entity's start month)``.
+        horizon: number of months the projection covers.
+
+    Returns:
+        Amount rows (income, expenses, loans, cards) then balance rows (accounts).
+    """
     months = [_month_at(start, i) for i in range(horizon)]
     last = months[-1]
     out: list[WhatIfRow] = []
     order = {"income": 0, "expense": 1, "loan": 2, "card": 3, "checking": 4}
-    for e in sorted(store.entities(), key=lambda x: (order.get(x.kind, 9), x.name.casefold(), x.id)):
+    ordered = sorted(data.entities, key=lambda x: (order.get(x.kind, 9), x.name.casefold(), x.id))
+    for e in ordered:
         if e.kind in ("expense", "income", "loan", "card") and any(_shown(e, m) for m in months):
             eff = max(start, e.start_month)
-            later = store.conn.execute(
-                "SELECT MIN(effective_month) FROM amount_history WHERE entity_id = ? AND effective_month > ?",
-                (e.id, eff),
-            ).fetchone()[0]
+            history = data.amounts.get(e.id, ())
+            later = next((m for m, _ in history if m > eff), None)
             note = f"a later change from {later} still applies" if later and later <= last else ""
-            out.append(WhatIfRow(e.id, e.name, e.kind, "amount", eff, store.amount_in_effect(e.id, eff), note))
-    rolled = {m: rolled_balances(store, m) for m in {max(start, e.start_month) for e in store.entities()}}
-    for e in sorted(store.entities(), key=lambda x: (order.get(x.kind, 9), x.name.casefold(), x.id)):
+            out.append(WhatIfRow(e.id, e.name, e.kind, "amount", eff, amount_in_effect(history, eff), note))
+    rolled = {m: rolled_balances(data, m) for m in {max(start, e.start_month) for e in data.entities}}
+    for e in ordered:
         if e.kind in ("checking", "loan", "card") and any(_in_range(e, m) for m in months):
             eff = max(start, e.start_month)  # balance carried forward to that month
             out.append(WhatIfRow(e.id, e.name, e.kind, "balance", eff, rolled[eff].get(e.id, e.balance or 0)))
@@ -73,10 +87,22 @@ def parse_cell(row: WhatIfRow, text: str) -> int | None:
     return parse_money(text)
 
 
-def scratch(store: Store, edits: dict[tuple[int, str], tuple[WhatIfRow, int | None]]) -> ScratchStore:
+def scratch(
+    data: BudgetData, edits: Mapping[tuple[int, str], tuple[WhatIfRow, int | None]]
+) -> tuple[BudgetData, frozenset[int]]:
+    """Return the What-if scratch copy of ``data`` and the accounts whose balance was typed.
+
+    Args:
+        data: the saved data; it is not changed.
+        edits: (entity id, field) -> (its row, the new cents value; None = card Auto).
+
+    Returns:
+        The edited copy, and the ids to pass to ``simulate(..., typed=...)`` so a typed
+        balance is the start balance as typed.
+    """
     amounts = {r.entity_id: (r.effective, v) for (_, f), (r, v) in edits.items() if f == "amount"}
     balances = {r.entity_id: v or 0 for (_, f), (r, v) in edits.items() if f == "balance"}
-    return ScratchStore(store, amounts, balances)
+    return with_edits(data, amounts, balances), frozenset(balances)
 
 
 def apply(store: Store, edits: dict[tuple[int, str], tuple[WhatIfRow, int | None]]) -> list[str]:

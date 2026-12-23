@@ -19,6 +19,7 @@ from budgetbuddy.paychecks import (
     segments,
 )
 from budgetbuddy.projection import simulate
+from budgetbuddy.snapshot import load
 
 
 class DaysTests(unittest.TestCase):
@@ -99,7 +100,7 @@ class RowsTests(unittest.TestCase):
 
     def test_projection_deposits_each_paycheck(self):
         apply_plan(self.store, self.plan())
-        jan = next(m for m in simulate(self.store, "2027-01", 2).months if m.month == "2027-01")
+        jan = next(m for m in simulate(load(self.store), "2027-01", 2).months if m.month == "2027-01")
         self.assertEqual(jan.income, 300000)
 
     def test_bad_input_changes_nothing(self):

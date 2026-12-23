@@ -61,7 +61,7 @@ class EntityType:
     frequency: str | None
 
 
-@dataclass
+@dataclass(frozen=True)
 class Entity:
     id: int
     type_id: int

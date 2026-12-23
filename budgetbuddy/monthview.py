@@ -135,8 +135,9 @@ def card_charges_total(store: Store, card_id: int, month: str) -> int:
 def amount_for(store: Store, ent: Entity, month: str) -> int | None:
     if ent.kind == "checking":
         from budgetbuddy.projection import balance_at
+        from budgetbuddy.snapshot import load
 
-        return balance_at(store, ent, month)
+        return balance_at(load(store), ent, month)
     if ent.kind == "card":
         stored = store.amount_in_effect(ent.id, month)
         if stored is None:
@@ -178,9 +179,11 @@ def status_text(store: Store, ent: Entity, month: str, amount: int | None) -> st
 
 def build_month(store: Store, month: str) -> dict:
     from budgetbuddy.projection import payments_made, rolled_balances
+    from budgetbuddy.snapshot import load
 
-    rolled = rolled_balances(store, month)  # account balances carried forward to this month
-    capped = payments_made(store, month)  # loan/card payments bigger than what's owed
+    data = load(store)
+    rolled = rolled_balances(data, month)  # account balances carried forward to this month
+    capped = payments_made(data, month)  # loan/card payments bigger than what's owed
     entities = store.entities()
     for ent in entities:
         attach_kinds(store, ent)

@@ -10,6 +10,7 @@ from budgetbuddy.errors import ValidationError
 from budgetbuddy.money import format_money
 from budgetbuddy.monthview import card_charges_total
 from budgetbuddy.projection import simulate
+from budgetbuddy.snapshot import load
 from budgetbuddy.ui.charts import ChartCanvas, daily_series
 from budgetbuddy.ui.dialogs import (
     attach_dialog_tips,
@@ -27,10 +28,11 @@ class WhatIfDialog:
         self.start = start
         self.horizon = horizon
         self.applied = False
-        self.rows = whatif.rows(self.store, start, horizon)
+        self.data = load(self.store)
+        self.rows = whatif.rows(self.data, start, horizon)
         self.by_iid = {f"{r.entity_id}:{r.field}": r for r in self.rows}
         self.edits: dict[tuple[int, str], tuple[whatif.WhatIfRow, int | None]] = {}
-        self.baseline = simulate(self.store, start, horizon)
+        self.baseline = simulate(self.data, start, horizon)
         self.current: str | None = None
 
         win = self.win = tk.Toplevel(host.root)
@@ -168,7 +170,8 @@ class WhatIfDialog:
 
     # -- preview ----------------------------------------------------------------
     def preview(self) -> None:
-        sim = simulate(whatif.scratch(self.store, self.edits), self.start, self.horizon)
+        data, typed = whatif.scratch(self.data, self.edits)
+        sim = simulate(data, self.start, self.horizon, typed=typed)
         names = unique_names(self.baseline.checking_names | sim.checking_names)
         base_ck, base_debt, labels = daily_series(self.baseline.points, names)
         new_ck, new_debt, _ = daily_series(sim.points, names)

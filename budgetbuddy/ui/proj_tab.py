@@ -9,6 +9,7 @@ from budgetbuddy.money import format_money
 from budgetbuddy.months import surrounding_months
 from budgetbuddy.prefs import HORIZONS, save_prefs
 from budgetbuddy.projection import simulate
+from budgetbuddy.snapshot import load
 from budgetbuddy.ui.charts import ChartCanvas, daily_series
 from budgetbuddy.ui.dialogs import table_with_scroll, text_with_scroll
 
@@ -182,7 +183,7 @@ class ProjPane:
         self._sync_start()
         if not self.start:
             return
-        sim = simulate(self.host.store, self.start, self.horizon)
+        sim = simulate(load(self.host.store), self.start, self.horizon)
         self.sim = sim
         checking, debt, labels = daily_series(sim.points, unique_names(sim.checking_names))
         self.chart_checking.redraw(checking, labels=labels)
