@@ -47,3 +47,28 @@ result-*
 .vscode/
 .idea/
 .DS_Store
+
+# Personal financial files: spreadsheets, exports, databases, backups.
+# The app still reads these; they just never get committed.
+*.ods
+*.xlsx
+*.xlsm
+*.xls
+*.csv
+*.qif
+*.ofx
+*.qfx
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.backup
+*.log
+exports/
+backups/
+References/*.zip
+References/*.png
+References/*.jpg
+!tests/**/*.ods
