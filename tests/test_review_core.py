@@ -4,6 +4,7 @@ months, model, start-up)."""
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -234,7 +235,8 @@ class EmptyDatabaseTests(unittest.TestCase):
             migrate(conn)
 
     def test_readonly_connect_with_uri_characters_in_path(self):
-        target = data_dir() / "we#ird?100%.db"
+        # "?" can't be in a Windows file name; "#" and "%" are URI syntax everywhere.
+        target = data_dir() / ("we#ird 100%.db" if sys.platform == "win32" else "we#ird?100%.db")
         create_new_db(target).close()
         conn = connect(target, readonly=True)
         self.addCleanup(conn.close)

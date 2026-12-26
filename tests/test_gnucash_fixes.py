@@ -58,6 +58,8 @@ class _Base(unittest.TestCase):
 
 class TzMixin(unittest.TestCase):
     def use_tz(self, name):
+        if not hasattr(time, "tzset"):
+            self.skipTest("Windows can't switch time zones inside one process")
         old = os.environ.get("TZ")
 
         def restore():

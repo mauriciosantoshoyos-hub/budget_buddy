@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+import shiboken6
 from PySide6.QtCore import (
     QEvent,
     QModelIndex,
@@ -385,8 +386,8 @@ class CellEditor(QFrame):
         QTimer.singleShot(0, self._check_focus)
 
     def _check_focus(self) -> None:
-        if self.busy or self.closed:
-            return
+        if self.busy or self.closed or not shiboken6.isValid(self):
+            return  # already gone (e.g. the table was rebuilt before this deferred check ran)
         focus = QApplication.focusWidget()
         if focus is None or self.isAncestorOf(focus) or focus is self.field:
             return  # still in the editor, or the whole window lost focus (another app)

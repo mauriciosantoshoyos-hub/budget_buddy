@@ -51,6 +51,7 @@ class _Base(unittest.TestCase):
         self.t = {x.name: x.id for x in self.store.types()}
         self.path = Path(self.tmp.name) / "book.gnucash"
         self.w = _BookWriter(self.path)
+        self.addCleanup(lambda: self.w.conn.close())  # tests that never read the book still free the file (Windows)
         self.w.conn.execute("INSERT INTO accounts VALUES ('loan', 'Car Loan', 'LIABILITY', 'root', 0, 0, 'usd')")
         self.w.conn.execute("INSERT INTO accounts VALUES ('interest', 'Interest', 'EXPENSE', 'root', 0, 0, 'usd')")
         self.w.conn.execute("INSERT INTO accounts VALUES ('ins', 'Insurance', 'EXPENSE', 'root', 0, 0, 'usd')")
