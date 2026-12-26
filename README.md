@@ -1,6 +1,12 @@
 # BudgetBuddy
 
-Desktop budgeting app (Python + tkinter). Data lives under XDG directories (`budgetbuddy`). The GnuCash book is never written.
+BudgetBuddy is a desktop app for planning monthly bills and paying down debt. List your checking accounts, bills, credit cards, loans and paychecks once, and it shows each month at a glance: what's paid, what's still due, and what's left over. It projects your checking balance and debts months ahead, warns before checking dips below $0 or a card goes over its limit, and shows when each card or loan will be paid off.
+
+If you keep your books in GnuCash, BudgetBuddy can read them (never write) to set itself up and to check that your plan matches what actually happened. It's for anyone who budgets month to month and wants something sturdier than a spreadsheet. Written in Python with tkinter; runs on Linux (and Guix).
+
+![The Month tab with sample data: bills, cards, loans and paychecks for December, with Paid/Due status and the month's totals](docs/screenshot-month.png)
+
+*Sample data only.* Data lives under XDG directories (`budgetbuddy`).
 
 ## Run
 
