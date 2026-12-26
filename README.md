@@ -68,3 +68,7 @@ Guix: `./start.scm` (wraps `guix shell -m manifest.scm -- python3 -m budgetbuddy
 | Lock | `budgetbuddy.lock` |
 | Prefs | `~/.config/budgetbuddy/prefs.json` |
 | Log | `~/.local/state/budgetbuddy/budgetbuddy.log` |
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
