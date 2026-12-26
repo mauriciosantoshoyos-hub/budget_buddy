@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import (
     QEvent,
@@ -20,6 +20,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QKeyEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QProgressBar,
+    QPushButton,
     QSplitter,
     QStyle,
     QStyledItemDelegate,
@@ -48,13 +50,23 @@ from budgetbuddy.monthview import (
     STATUS_DUE,
     STATUS_ON_CARD,
     STATUS_PAID,
+    MonthRow,
+    account_groups,
+    all_rows,
     attach_kinds,
     build_month,
     nearest_month_with_items,
+    type_names,
+    with_type,
 )
 from budgetbuddy.paychecks import can_calculate
-from budgetbuddy.prefs import save_prefs
-from budgetbuddy.snapshot import load
+from budgetbuddy.prefs import (
+    MONTH_GROUPS,
+    clean_groups_open,
+    save_prefs,
+    valid_month_group,
+)
+from budgetbuddy.snapshot import BudgetData, load
 from budgetbuddy.ui.audit_panel import AuditPanel
 from budgetbuddy.ui.dialogs import (
     ask_fork,
@@ -65,18 +77,23 @@ from budgetbuddy.ui.dialogs import (
 )
 from budgetbuddy.ui.entity_dialog import entity_dialog
 from budgetbuddy.ui.logic import (
+    GROUPING_LABELS,
     MONTH_COLUMNS,
     MONTH_HEADINGS,
+    MONTH_NAMES,
     empty_month_hint,
+    group_cells,
     month_stats,
     month_title,
     notes_tooltip,
     paid_share,
+    row_sort_keys,
     row_texts,
     sections_with,
     step_buttons_enabled,
     totals_line,
 )
+from budgetbuddy.ui.palette import kind_chip
 from budgetbuddy.ui.widgets import StatCard, Theme, button, label, muted
 
 if TYPE_CHECKING:
@@ -85,8 +102,34 @@ if TYPE_CHECKING:
 ENTITY_ROLE = Qt.ItemDataRole.UserRole
 SECTION_ROLE = Qt.ItemDataRole.UserRole + 1
 TIP_ROLE = Qt.ItemDataRole.UserRole + 2
+KIND_ROLE = Qt.ItemDataRole.UserRole + 3  # entity rows: the entity's kind (colors the Type chip)
+GROUP_ROLE = Qt.ItemDataRole.UserRole + 4  # account group rows: the group's key
 COL = {key: i for i, key in enumerate(MONTH_COLUMNS)}
 RIGHT_ALIGNED = ("amount", "day")
+ALL_TYPES = "All types"
+
+
+class MonthItem(QTreeWidgetItem):
+    """A Month table row that sorts by real values (money, clamped day), not by text.
+
+    Group and section rows keep their fixed order whichever way a column is sorted;
+    entity rows sort by the column's key from :func:`row_sort_keys`.
+    """
+
+    def __init__(self, cells: list[str], order: int | tuple[tuple[Any, ...], ...]) -> None:
+        super().__init__(cells)
+        self.order = order  # group rows: their place; entity rows: one sort key per column
+
+    def __lt__(self, other: QTreeWidgetItem) -> bool:
+        mine, theirs = self.order, getattr(other, "order", None)
+        tree = self.treeWidget()
+        if isinstance(mine, int) and isinstance(theirs, int):
+            descending = tree is not None and tree.header().sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+            return mine > theirs if descending else mine < theirs
+        if isinstance(mine, tuple) and isinstance(theirs, tuple):
+            column = tree.sortColumn() if tree is not None else COL["day"]
+            return bool(mine[column] < theirs[column])
+        return super().__lt__(other)
 
 
 class CellDelegate(QStyledItemDelegate):
@@ -104,7 +147,7 @@ class CellDelegate(QStyledItemDelegate):
             painter.fillRect(option.rect, background)
         column = index.column()
         is_entity = index.sibling(index.row(), 0).data(ENTITY_ROLE) is not None
-        if column not in (COL["status"], COL["notes"]) or not is_entity:
+        if column not in (COL["status"], COL["notes"], COL["type"]) or not is_entity:
             super().paint(painter, option, index)
             return
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
@@ -121,6 +164,10 @@ class CellDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if column == COL["notes"]:
             self._paint_note(painter, option.rect, text)
+        elif column == COL["type"]:
+            kind = str(index.sibling(index.row(), 0).data(KIND_ROLE) or "")
+            fg, bg = kind_chip(self.theme.palette, kind)
+            self._paint_chip(painter, option, text, fg, bg, bold=False)
         else:
             self._paint_status(painter, option, text)
         painter.restore()
@@ -144,23 +191,31 @@ class CellDelegate(QStyledItemDelegate):
             STATUS_DUE: (pal.due, pal.due_bg),
             STATUS_ON_CARD: (pal.muted, pal.surface_alt),
         }
-        fm = option.fontMetrics
-        font = QFont(option.font)
         if text not in colors:
             painter.setPen(QColor(pal.muted))
             painter.drawText(option.rect.adjusted(8, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, text)
             return
         fg, bg = colors[text]
-        font.setBold(True)
+        self._paint_chip(painter, option, text, fg, bg, bold=True)
+
+    @staticmethod
+    def _paint_chip(painter: QPainter, option: QStyleOptionViewItem, text: str, fg: str, bg: str, *,
+                    bold: bool) -> None:
+        """Draw ``text`` as a rounded chip at the left of the cell (cut to the cell's width)."""
+        font = QFont(option.font)
+        font.setBold(bold)
         painter.setFont(font)
-        width = fm.horizontalAdvance(text) + 22
+        fm = painter.fontMetrics()
+        room = max(0, option.rect.width() - 12)
+        shown = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(0, room - 22))
+        width = min(room, fm.horizontalAdvance(shown) + 22)
         height = fm.height() + 6
         rect = QRectF(option.rect.left() + 6, option.rect.center().y() - height / 2 + 0.5, width, height)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(bg))
         painter.drawRoundedRect(rect, height / 2, height / 2)
         painter.setPen(QColor(fg))
-        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, shown)
 
 
 class MonthTree(QTreeWidget):
@@ -189,6 +244,10 @@ class MonthTree(QTreeWidget):
         header.setSectionResizeMode(COL["detail"], QHeaderView.ResizeMode.Stretch)
         self.headerItem().setTextAlignment(COL["amount"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.headerItem().setTextAlignment(COL["day"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        header.setSortIndicator(COL["day"], Qt.SortOrder.AscendingOrder)
+        header.setSortIndicatorShown(True)
+        header.setSectionsClickable(True)
+        header.setToolTip("Click a column heading to sort each group by it; click again to reverse.")
         self.delegate = CellDelegate(page.host.theme, self)
         self.setItemDelegate(self.delegate)
 
@@ -360,6 +419,7 @@ class MonthPage(QWidget):
         self.editor: CellEditor | None = None
         self._items_month: str | None = None
         self._building = False
+        self.type_filter = ""  # "" = every type (session only)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 18, 24, 18)
         outer.setSpacing(14)
@@ -389,6 +449,7 @@ class MonthPage(QWidget):
         self.tree.verticalScrollBar().valueChanged.connect(lambda _v: self.cancel_edit())
         self.tree.header().sectionResized.connect(lambda *_: self.cancel_edit())
         host.theme.changed.connect(self._repaint)
+        host.theme.changed.connect(self._fit_title)
         self.fill_months()
         self.refresh()
 
@@ -411,7 +472,74 @@ class MonthPage(QWidget):
         bar.addWidget(self.month_combo)
         bar.addWidget(self.btn_next)
         bar.addStretch(1)
+        bar.addWidget(muted("Group by", wrap=False))
+        self.group_buttons: dict[str, QPushButton] = {}
+        self.group_set = QButtonGroup(self)
+        self.group_set.setExclusive(True)
+        tips = {"account": "One list per account: everything paid from or into it, sortable by date.",
+                "section": "The fixed sections: Checking, Spent from Checking, Credit Cards, Loans, "
+                           "Charged to Cards, Income."}
+        for i, key in enumerate(MONTH_GROUPS):
+            b = QPushButton(GROUPING_LABELS[key])
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setProperty("segment", "left" if i == 0 else "right")
+            b.setToolTip(tips[key])
+            self.group_set.addButton(b, i)
+            self.group_buttons[key] = b
+            bar.addWidget(b)
+            if i == 0:
+                bar.addSpacing(-bar.spacing())
+        self.group_buttons[self.grouping].setChecked(True)
+        self.group_set.idClicked.connect(lambda i: self.set_grouping(MONTH_GROUPS[i]))
+        bar.addSpacing(12)
+        self.type_combo = QComboBox()
+        self.type_combo.setToolTip("Show only rows of one Type")
+        self.type_combo.addItem(ALL_TYPES)
+        self.type_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.type_combo.activated.connect(lambda _i: self.set_type_filter(self.type_combo.currentText()))
+        bar.addWidget(self.type_combo)
         return bar
+
+    @property
+    def grouping(self) -> str:
+        """The Month table's grouping, "account" or "section" (remembered in prefs)."""
+        return valid_month_group(self.host.prefs.get("month_group"))
+
+    def set_grouping(self, grouping: str) -> None:
+        """Group the Month table by account or by section, and remember the choice."""
+        grouping = valid_month_group(grouping)
+        self.group_buttons[grouping].setChecked(True)
+        if grouping == self.grouping:
+            return
+        self.host.prefs["month_group"] = grouping
+        save_prefs(self.host.prefs)
+        self.refresh()
+
+    def set_type_filter(self, type_name: str) -> None:
+        """Show only rows of type ``type_name`` ("All types" or "" shows every row)."""
+        self.type_filter = "" if type_name == ALL_TYPES else type_name
+        self.refresh()
+
+    def _fill_types(self, rows: tuple[MonthRow, ...]) -> None:
+        """List the month's types in the Type filter; drop the filter when its type is gone."""
+        names = type_names(rows)
+        if self.type_filter and self.type_filter not in names:
+            self.type_filter = ""
+        self.type_combo.blockSignals(True)
+        self.type_combo.clear()
+        self.type_combo.addItem(ALL_TYPES)
+        self.type_combo.addItems(list(names))
+        self.type_combo.setCurrentText(self.type_filter or ALL_TYPES)
+        self.type_combo.blockSignals(False)
+
+    def _fit_title(self) -> None:
+        """Give the month title the width of the longest month name, so ‹ › don't move (§5.1)."""
+        self.title.ensurePolished()
+        fm = self.title.fontMetrics()
+        digit = max(fm.horizontalAdvance(d) for d in "0123456789")
+        widest = max(fm.horizontalAdvance(f"{name} ") for name in MONTH_NAMES)
+        self.title.setFixedWidth(widest + 4 * digit + fm.horizontalAdvance("0"))
 
     def _stats_row(self) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -436,14 +564,15 @@ class MonthPage(QWidget):
         row = QHBoxLayout()
         row.setSpacing(8)
         self.btn_add = button("+ Add", "Add an entity (Ctrl+N)", self.add, primary=True)
-        self.btn_edit = button("Edit", "Edit the selected entity (Enter)", self.edit)
+        self.btn_edit = button("Edit", "Edit the selected entity (Enter)", self.edit, tone="edit")
         self.btn_del = button("Delete", "Delete the selected entity (Delete)", self.delete, danger=True)
-        self.btn_deact = button("Deactivate…", "Stop the selected entity from a month on", self.deactivate)
+        self.btn_deact = button("Deactivate…", "Stop the selected entity from a month on", self.deactivate,
+                                tone="edit")
         self.btn_pay = button("Bi-weekly…", "Monthly income only: build each month's rows from bi-weekly paychecks",
-                              self.paychecks)
-        self.btn_audit = button("Run Audit", "Compare this month to the GnuCash book", self.run_audit)
-        self.btn_collapse = button("Collapse all", "Collapse every section", self.collapse_all)
-        self.btn_expand = button("Expand all", "Expand every section", self.expand_all)
+                              self.paychecks, tone="edit")
+        self.btn_audit = button("Run Audit", "Compare this month to the GnuCash book", self.run_audit, tone="tool")
+        self.btn_collapse = button("Collapse all", "Collapse every group", self.collapse_all)
+        self.btn_expand = button("Expand all", "Expand every group", self.expand_all)
         for b in (self.btn_add, self.btn_edit, self.btn_del, self.btn_deact, self.btn_pay):
             row.addWidget(b)
         row.addSpacing(8)
@@ -495,6 +624,7 @@ class MonthPage(QWidget):
         self.btn_prev.setEnabled(prev_ok)
         self.btn_next.setEnabled(next_ok)
         self.title.setText(month_title(month))
+        self._fit_title()
 
     def step(self, delta: int) -> None:
         """Move one month back or forward (does nothing at the year bounds)."""
@@ -531,6 +661,7 @@ class MonthPage(QWidget):
         self.audit.data_changed(self.host.selected_month)
         month = self.host.selected_month
         self._building = True
+        self.tree.setSortingEnabled(False)  # filled unsorted, then sorted once
         self.tree.clear()
         try:
             if not month:
@@ -539,47 +670,86 @@ class MonthPage(QWidget):
             snap = load(self.host.store)
             view = build_month(snap, month)
             self._show_totals(view.totals)
-            open_state = sections_with(self.host.prefs.get("sections_open"), {})
-            pal = self.host.theme.palette
-            section_font = QFont(self.tree.font())
-            section_font.setBold(True)
-            for key in SECTIONS:
-                rows = view.rows[key]
-                if not rows:
-                    continue
-                parent = QTreeWidgetItem([SECTION_TITLES[key], format_money(view.totals.sections[key]),
-                                          "", "", "", "", ""])
-                parent.setData(0, SECTION_ROLE, key)
-                for c in range(len(MONTH_COLUMNS)):
-                    parent.setFont(c, section_font)
-                    parent.setBackground(c, QBrush(QColor(pal.surface_alt)))
-                parent.setTextAlignment(COL["amount"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                self.tree.addTopLevelItem(parent)
-                for row in rows:
-                    stored = None
-                    if row.entity.kind == "card" and row.amount_cents is not None:
-                        stored = self.host.store.amount_in_effect(row.entity.id, month)
-                    texts = row_texts(row, stored is not None, notes_tooltip(snap, row.entity, month))
-                    child = QTreeWidgetItem(list(texts.cells))
-                    child.setData(0, ENTITY_ROLE, row.entity.id)
-                    child.setData(0, TIP_ROLE, (texts.tooltip_name, texts.tooltip_notes))
-                    for key_c in RIGHT_ALIGNED:
-                        child.setTextAlignment(COL[key_c], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                    if texts.due:
-                        for c in range(len(MONTH_COLUMNS)):
-                            child.setBackground(c, QBrush(QColor(pal.due_row)))
-                    if row.overlap:
-                        child.setForeground(0, QBrush(QColor(pal.warn)))
-                    parent.addChild(child)
-                parent.setExpanded(open_state.get(key, True))
+            everything = all_rows(view)
+            self._fill_types(everything)
+            if self.grouping == "account":
+                self._fill_by_account(snap, month, with_type(everything, self.type_filter))
+            else:
+                self._fill_by_section(snap, month, view.rows, view.totals.sections)
             self._fit_columns()
             self._show_empty(None if self.tree.topLevelItemCount() else snap)
         finally:
+            self.tree.setSortingEnabled(True)  # sorts by the header's current column and order
             self._building = False
         if keep is not None:
             self.select_entity(keep)
         self.sync_buttons()
         self.host.refresh_projections()
+
+    def _group_item(self, cells: tuple[str, ...], place: int) -> MonthItem:
+        """Return a bold, tinted group (or section) row holding ``cells``, sorted at ``place``."""
+        pal = self.host.theme.palette
+        bold = QFont(self.tree.font())
+        bold.setBold(True)
+        parent = MonthItem(list(cells), place)
+        for c in range(len(MONTH_COLUMNS)):
+            parent.setFont(c, bold)
+            parent.setBackground(c, QBrush(QColor(pal.surface_alt)))
+        parent.setTextAlignment(COL["amount"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.tree.addTopLevelItem(parent)
+        return parent
+
+    def _entity_item(self, snap: BudgetData, month: str, row: MonthRow) -> MonthItem:
+        """Return the table row of one entity, styled and with its sort keys."""
+        pal = self.host.theme.palette
+        stored = None
+        if row.entity.kind == "card" and row.amount_cents is not None:
+            stored = self.host.store.amount_in_effect(row.entity.id, month)
+        texts = row_texts(row, stored is not None, notes_tooltip(snap, row.entity, month), self.grouping)
+        child = MonthItem(list(texts.cells), row_sort_keys(row, month, self.grouping))
+        child.setData(0, ENTITY_ROLE, row.entity.id)
+        child.setData(0, TIP_ROLE, (texts.tooltip_name, texts.tooltip_notes))
+        child.setData(0, KIND_ROLE, row.entity.kind)
+        for key_c in RIGHT_ALIGNED:
+            child.setTextAlignment(COL[key_c], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if texts.due:
+            for c in range(len(MONTH_COLUMNS)):
+                child.setBackground(c, QBrush(QColor(pal.due_row)))
+        if row.overlap:
+            child.setForeground(0, QBrush(QColor(pal.warn)))
+        if self.grouping == "account" and row.entity.kind == "income" and row.amount_cents:
+            child.setForeground(COL["amount"], QBrush(QColor(pal.good)))
+        return child
+
+    def _fill_by_section(self, snap: BudgetData, month: str, rows: Mapping[str, tuple[MonthRow, ...]],
+                         totals: Mapping[str, int]) -> None:
+        """Fill the table with the fixed sections (Group by Section, §5.1)."""
+        open_state = sections_with(self.host.prefs.get("sections_open"), {})
+        for place, key in enumerate(SECTIONS):
+            shown = with_type(rows[key], self.type_filter)
+            if not shown:
+                continue
+            total = totals[key] if not self.type_filter else sum(r.amount_cents or 0 for r in shown)
+            parent = self._group_item((SECTION_TITLES[key], "", format_money(total), "", "", "", "", ""), place)
+            parent.setData(0, SECTION_ROLE, key)
+            for row in shown:
+                parent.addChild(self._entity_item(snap, month, row))
+            parent.setExpanded(open_state.get(key, True))
+
+    def _fill_by_account(self, snap: BudgetData, month: str, rows: tuple[MonthRow, ...]) -> None:
+        """Fill the table with one group per account (Group by Account, §5.1)."""
+        pal = self.host.theme.palette
+        open_state = clean_groups_open(self.host.prefs.get("groups_open"))
+        for place, group in enumerate(account_groups(snap, rows)):
+            parent = self._group_item(group_cells(group), place)
+            parent.setData(0, GROUP_ROLE, group.key)
+            if group.net < 0:
+                parent.setForeground(COL["amount"], QBrush(QColor(pal.warn)))
+            elif group.net > 0:
+                parent.setForeground(COL["amount"], QBrush(QColor(pal.good)))
+            for row in group.rows:
+                parent.addChild(self._entity_item(snap, month, row))
+            parent.setExpanded(open_state.get(group.key, True))
 
     def _repaint(self) -> None:
         """Theme or text size changed: redraw rows (tints come from the palette)."""
@@ -620,8 +790,8 @@ class MonthPage(QWidget):
 
     def _fit_columns(self) -> None:
         fm = self.tree.fontMetrics()
-        caps = {"name": 300, "amount": 190, "pay": 190, "day": 70, "status": 130, "notes": 70}
-        mins = {"name": 140, "amount": 120, "pay": 110, "day": 48, "status": 110, "notes": 64}
+        caps = {"name": 300, "type": 200, "amount": 190, "pay": 190, "day": 70, "status": 130, "notes": 70}
+        mins = {"name": 140, "type": 110, "amount": 120, "pay": 110, "day": 48, "status": 110, "notes": 64}
         for key, cap in caps.items():
             c = COL[key]
             widest = fm.horizontalAdvance(MONTH_HEADINGS[c]) + 34
@@ -737,10 +907,20 @@ class MonthPage(QWidget):
         QTimer.singleShot(0, self.edit)
 
     def _remember_section(self, item: QTreeWidgetItem, is_open: bool) -> None:
-        key = item.data(0, SECTION_ROLE)
-        if self._building or key is None:
+        if self._building:
             return
-        self._save_sections({str(key): is_open})
+        group = item.data(0, GROUP_ROLE)
+        if group is not None:
+            self._save_groups({str(group): is_open})
+            return
+        key = item.data(0, SECTION_ROLE)
+        if key is not None:
+            self._save_sections({str(key): is_open})
+
+    def _save_groups(self, changes: dict[str, bool]) -> None:
+        prefs = self.host.prefs
+        prefs["groups_open"] = {**clean_groups_open(prefs.get("groups_open")), **changes}
+        save_prefs(prefs)
 
     def _save_sections(self, changes: dict[str, bool]) -> None:
         prefs = self.host.prefs
@@ -756,17 +936,24 @@ class MonthPage(QWidget):
         self._set_sections_open(False)
 
     def _set_sections_open(self, is_open: bool) -> None:
-        changes = {}
+        sections: dict[str, bool] = {}
+        groups: dict[str, bool] = {}
         self._building = True
         try:
             for i in range(self.tree.topLevelItemCount()):
                 top = self.tree.topLevelItem(i)
                 assert top is not None
                 top.setExpanded(is_open)
-                changes[str(top.data(0, SECTION_ROLE))] = is_open
+                if top.data(0, GROUP_ROLE) is not None:
+                    groups[str(top.data(0, GROUP_ROLE))] = is_open
+                elif top.data(0, SECTION_ROLE) is not None:
+                    sections[str(top.data(0, SECTION_ROLE))] = is_open
         finally:
             self._building = False
-        self._save_sections(changes)
+        if sections:
+            self._save_sections(sections)
+        if groups:
+            self._save_groups(groups)
 
     # -- actions --------------------------------------------------------------
     def _undoable(self) -> object:

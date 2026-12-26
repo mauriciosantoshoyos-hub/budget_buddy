@@ -1,4 +1,5 @@
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,9 +38,11 @@ class DbTests(unittest.TestCase):
         }
         self.assertEqual(kinds, {"checking", "loan", "card", "expense", "income"})
         conn.close()
-        mode = db_path().stat().st_mode & 0o777
-        self.assertEqual(mode, 0o600)
+        if sys.platform != "win32":  # Windows has no owner-only mode bits (the user folder is private)
+            mode = db_path().stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no owner-only mode bits")
     def test_data_dir_is_private(self):
         create_new_db().close()
         mode = db_path().parent.stat().st_mode & 0o777

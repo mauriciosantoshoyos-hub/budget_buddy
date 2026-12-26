@@ -65,6 +65,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.only and name != args.only:
             continue
         win.select_tab(index)
+        if name == "month":
+            # A selected bill, so Edit, Delete and Deactivate show their colors.
+            power = next(e for e in win.store.entities() if e.name == "Power")
+            win.month_page.select_entity(power.id)
         shot(win, name)
     if not args.only:
         from budgetbuddy.ui.entity_dialog import EntityDialog

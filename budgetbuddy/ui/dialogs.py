@@ -144,9 +144,9 @@ class TypesDialog(Dialog):
         self.err = _error()
         self.body.addWidget(self.err)
         extra = [
-            button("Add", "Add a type from the form.", self.add),
-            button("Rename", "Rename the selected type.", self.rename),
-            button("Remove", "Remove the selected type if unused.", self.remove),
+            button("Add", "Add a type from the form.", self.add, primary=True),
+            button("Rename", "Rename the selected type.", self.rename, tone="edit"),
+            button("Remove", "Remove the selected type if unused.", self.remove, danger=True),
         ]
         self.set_buttons("Save", self.accept, primary_tip="Keep the changes (Ctrl+Enter).", extra=extra)
         self.cancel_button.setToolTip("Discard every change made in this dialog (Escape).")

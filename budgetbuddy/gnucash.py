@@ -506,10 +506,14 @@ class Book:
         tmp = Path(name)
         try:
             src = sqlite3.connect(self.path)
-            dest = sqlite3.connect(tmp)
-            src.backup(dest)
-            src.close()
-            dest.close()
+            try:
+                dest = sqlite3.connect(tmp)
+                try:
+                    src.backup(dest)
+                finally:
+                    dest.close()  # closed before any unlink: Windows can't delete an open file
+            finally:
+                src.close()
             os.chmod(tmp, 0o600)
             conn = _open_sqlite(tmp)
             self._tmp = tmp

@@ -159,7 +159,7 @@ class ProjPage(QWidget):
         row.addWidget(self.horizon_box)
         row.addStretch(1)
         self.btn_whatif = button("What-if…", "Try different amounts and balances against the baseline. "
-                                 "Nothing is saved until Apply.", self.open_whatif, primary=True)
+                                 "Nothing is saved until Apply.", self.open_whatif, tone="tool")
         row.addWidget(self.btn_whatif)
         return row
 

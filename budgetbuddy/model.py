@@ -300,9 +300,9 @@ class Store:
                ORDER BY effective_month DESC LIMIT 1""",
             (entity_id, month),
         ).fetchone()
-        if row is None:
+        if row is None or row["amount"] is None:
             return None
-        return row["amount"]
+        return int(row["amount"])
 
     def set_amount(
         self, entity_id: int, month: str, amount: int | None, *, always_write: bool = False
@@ -423,11 +423,8 @@ class Store:
         if kind == "card":
             limit = fields.get("card_limit")
             if limit not in (None, ""):
-                if isinstance(limit, int):
-                    cents = limit
-                else:
-                    cents = parse_money(str(limit), allow_negative=False)
-                if cents <= 0:
+                cents = limit if isinstance(limit, int) else parse_money(str(limit), allow_negative=False)
+                if cents is None or cents <= 0:
                     raise ValidationError("Limit must be greater than $0.")
                 out["card_limit"] = cents
         if kind == "expense":
@@ -823,7 +820,7 @@ class Store:
         def changed(key: str) -> bool:
             if key not in fields:
                 return False
-            return _int_or_none(fields[key]) != getattr(existing, key)
+            return bool(_int_or_none(fields[key]) != getattr(existing, key))
 
         if existing.kind == "expense":
             if "pay_from" in fields:

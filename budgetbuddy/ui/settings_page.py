@@ -81,7 +81,7 @@ class SettingsPage(QWidget):
         self.book.returnPressed.connect(self.host.save_book_path)
         row.addWidget(self.book, 1)
         row.addWidget(button("Browse…", "Choose a .gnucash SQLite book.", self.host.browse_book))
-        row.addWidget(button("Save path", "Save the typed book path.", self.host.save_book_path))
+        row.addWidget(button("Save path", "Save the typed book path.", self.host.save_book_path, primary=True))
         card.body.addLayout(row)
         return card
 
@@ -115,14 +115,15 @@ class SettingsPage(QWidget):
         grid = QGridLayout()
         grid.setSpacing(8)
         items = (
-            ("Types…", "Add, rename, or remove types.", self.host.open_types),
-            ("Change start month…", "Change the month BudgetBuddy starts on (YYYY-MM).", self.host.change_start_month),
-            ("Export JSON…", "Export all data to JSON (includes notes).", self.host.export_json),
-            ("Import JSON…", "Replace all data from a JSON export.", self.host.import_json),
-            ("Restore backup…", "Restore a rotated database backup.", self.host.restore_backup),
+            ("Types…", "Add, rename, or remove types.", self.host.open_types, "edit"),
+            ("Change start month…", "Change the month BudgetBuddy starts on (YYYY-MM).",
+             self.host.change_start_month, "edit"),
+            ("Export JSON…", "Export all data to JSON (includes notes).", self.host.export_json, "tool"),
+            ("Import JSON…", "Replace all data from a JSON export.", self.host.import_json, "tool"),
+            ("Restore backup…", "Restore a rotated database backup.", self.host.restore_backup, "tool"),
         )
-        for i, (text, tip, action) in enumerate(items):
-            grid.addWidget(button(text, tip, action), i // 2, i % 2)
+        for i, (text, tip, action, tone) in enumerate(items):
+            grid.addWidget(button(text, tip, action, tone=tone), i // 2, i % 2)
         reset = button("Reset all data…", "Delete every item, amount, status and note and start empty. "
                        "A backup is made first.", self.host.reset_all, danger=True)
         grid.addWidget(reset, 2, 1)
@@ -134,11 +135,11 @@ class SettingsPage(QWidget):
         row = QHBoxLayout()
         row.addWidget(button("Import from GnuCash…",
                              "Scan the book and add checking, cards, loans, bills and income for the selected month.",
-                             self.host.import_gnucash, primary=True))
+                             self.host.import_gnucash, tone="tool"))
         row.addWidget(button("Import budget spreadsheet…",
                              "Read a .ods budget with one sheet per month (January … December) and add every row: "
                              "bills, loans, cards, card charges and income, with each month's amount, Paid/Due "
-                             "and notes.", self.host.import_sheet))
+                             "and notes.", self.host.import_sheet, tone="tool"))
         row.addStretch(1)
         card.body.addLayout(row)
         return card

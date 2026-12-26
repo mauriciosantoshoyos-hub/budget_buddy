@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 
+from budgetbuddy.ui.logic import COLUMN_INDEX as COL
 from tests.qt_support import QtCase, process
 from tests.test_inline_edit import _seed
 
@@ -36,7 +37,7 @@ class InlineGuiTests(QtCase):
         self.enter(ed, "950")
         self.assertIsNone(self.page.editor)
         self.assertEqual(self.store.amount_in_effect(self.rent.id, "2026-01"), 95000)
-        self.assertEqual(self.item_of(self.rent.id).text(1), "$950.00")
+        self.assertEqual(self.item_of(self.rent.id).text(COL["amount"]), "$950.00")
         self.assertEqual(self.page.selected_entity_id(), self.rent.id)
         self.assertTrue(self.win.undo.undo())
         self.assertEqual(self.store.amount_in_effect(self.rent.id, "2026-01"), 90000)
@@ -86,7 +87,7 @@ class InlineGuiTests(QtCase):
         self.assertTrue(ed.hint.text())
         self.enter(ed, "")
         self.assertIsNone(self.store.amount_in_effect(self.card.id, "2026-01"))
-        self.assertEqual(self.item_of(self.card.id).text(1), "$40.00")
+        self.assertEqual(self.item_of(self.card.id).text(COL["amount"]), "$40.00")
         self.win.undo.undo()
         self.assertEqual(self.store.amount_in_effect(self.card.id, "2026-01"), 7000)
 
@@ -101,11 +102,11 @@ class InlineGuiTests(QtCase):
         self.page.edit = lambda: opened.append(self.page.selected_entity_id())
         item = self.item_of(self.rent.id)
         self.select(self.rent.id)
-        self.page._double_clicked(item, 1)
+        self.page._double_clicked(item, COL["amount"])
         process()
         self.assertIsNone(self.page.editor)
         self.assertEqual(opened, [self.rent.id])
-        self.page._double_clicked(item, 4)  # Status: single-click only
+        self.page._double_clicked(item, COL["status"])  # Status: single-click only
         process()
         self.assertEqual(opened, [self.rent.id])
 
@@ -131,8 +132,6 @@ class InlineGuiTests(QtCase):
         self.assertEqual(self.store.entity(self.rent.id).pay_from, self.chk2.id)
 
     def test_notes_tooltip_on_selection_and_hover(self):
-        from budgetbuddy.ui.month_page import COL
-
         self.select(self.rent.id)
         self.assertEqual(self.page.selection_tip(), "Always: landlord")
         item = self.item_of(self.rent.id)
@@ -140,8 +139,6 @@ class InlineGuiTests(QtCase):
         self.assertEqual(self.page.cell_tip(item, COL["amount"]), "")
 
     def test_overlap_tooltip_on_name(self):
-        from budgetbuddy.ui.month_page import COL
-
         self.store.update_entity(self.gym.id, {"name": "rent"}, selected_month="2026-01")
         self.page.refresh()
         item = self.item_of(self.gym.id)

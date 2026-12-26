@@ -1,4 +1,4 @@
-# **Budget App — Spec (v4.0)**
+# **Budget App — Spec (v4.1)**
 
 # **1\. Goal**
 
@@ -56,8 +56,14 @@ These words mean exactly this everywhere: spec, code (class, column and function
 | **—** | Status text of a bill whose amount in effect is \$0: not toggleable, not counted (§5.3). |
 | **Left over** | Income − Expenses for the month. |
 | **Month tab** | The tab showing the selected month's entities, totals and audit panel. |
-| **Section** | A fixed top-level row group in the Month table (§5.1). |
-| **Month table** | The Month tab's one tree table: sections with their entities as children (§5.1). |
+| **Section** | A fixed top-level row group in the Month table when grouped by Section (§5.1). |
+| **Month table** | The Month tab's one tree table: account groups or sections, with their entities as children (§5.1). |
+| **Grouping** | How the Month table groups its rows: **Group by Account** (the default) or **Group by Section**; switched with the `Account` · `Section` toggle and remembered in prefs (§5.1). |
+| **Account group** | In Group by Account, one top-level row per account money moves in or out of: the account's own row (checking only), every row paid from it (Pay from) and every income deposited to it (Deposit to). Rows with no known account go in **No account**, last (§5.1). |
+| **Money in / Money out** | An account group's income deposited to the account / bills and card charges paid from it this month (\$0 rows add nothing). The group row's Amount is Money in − Money out. |
+| **Type column** | Month table column showing each entity's type name (e.g. "Monthly Expense", "Credit Card") as a **Type chip** colored by kind. |
+| **Type filter** | The Month tab's `All types` dropdown: shows only rows of one type, in either grouping. Not remembered. |
+| **Button tone** | The color of a button by what it does (§5.1a): primary (filled accent: add, save, go on), edit (blue: change the selected item), tool (teal: check or bring in data), danger (red: delete, remove, reset) or plain. |
 | **Stat card** | A small card showing one total in large type (Month tab: Checking, Income, Expenses, Left over, End checking, Paid / Due; Projections tab: horizon totals). |
 | **Status chip** | The rounded label drawn in a bill's Status cell: **Paid** (green), **Due** (amber), **On card** (grey), or plain `—` (§5.3). |
 | **Light / Dark** | The two themes (§5.1a). Each is one palette of semantic colors. |
@@ -115,7 +121,7 @@ These words mean exactly this everywhere: spec, code (class, column and function
 | **Deposit day / Deposit month** | The day an income is deposited (`deposit_day`) / the month (1–12) a yearly income is deposited (`deposit_month`). |
 | **Backup** | One of up to three rotating copies of the database, made at start, before JSON import and before Restore backup (not before a wizard import) (§8). |
 | **Good backup** | A backup that passes `quick_check`. |
-| **Prefs** | UI preferences in `prefs.json` (text size, theme, open sections, last month, projection horizon). |
+| **Prefs** | UI preferences in `prefs.json` (text size, theme, grouping, open sections and account groups, last month, projection horizon). |
 | **Settings** | App settings in the database (book path, match window, tolerance, stale months). Never the tab. |
 | **Settings tab** | The third tab (§5.1), where Settings are edited. |
 
@@ -129,7 +135,8 @@ These words mean exactly this everywhere: spec, code (class, column and function
 
 * Python 3 standard library plus **PySide6** (Qt 6, LGPL, used as shared libraries) for the window. The calculation core (§9) imports no Qt.  
 * Charts are drawn with `QPainter` (no matplotlib, no QtCharts): simple lines with a soft fill, so the theme palette and text size apply directly.  
-* Runs on Guix (X11, the Qt `xcb` platform; any window manager, e.g. i3). Launch: `python3 -m budgetbuddy`.  
+* Runs on Linux (built for Guix on X11, the Qt `xcb` platform; any window manager, e.g. i3), macOS and Windows, with the same window, Fusion style and palettes on each. Launch: `python3 -m budgetbuddy`. Nothing in the app is specific to one system except where its files live (§8) and the single-instance lock.  
+* **macOS and Windows:** Python 3.12 or newer and `pip install PySide6`. A GitHub Actions workflow (`.github/workflows/tests.yml`) runs lint, the type check and every test, window tests included (offscreen), on Linux, macOS and Windows on each push.  
 * **Guix:** `manifest.scm` lists `python`, `python-pyside-6` and `xvfb-run`; `start.scm` pulls the repo, builds that environment with `guix shell -m manifest.scm` and starts the app (§9).  
 * Tests use stdlib `unittest` (no pytest). Window tests use Qt's `QtTest` and run offscreen (`QT_QPA_PLATFORM=offscreen`) or on a real X server under `xvfb-run`; they are skipped when PySide6 is missing.
 
@@ -285,9 +292,10 @@ One window: a **header** (logo, the three tab buttons Month · Projections · Se
 **Month**
 
 * Month dropdown at the top; it opens on the last month you viewed (remembered in prefs), not on today's month. On first run (no saved month) a small dialog asks which month to start on and saves it: an empty `YYYY-MM` field (no clock), validated; `Cancel` exits the app. `‹` / `›` buttons beside the dropdown step one month back/forward; the dropdown lists 12 months either side of the selected month (no clock), within the §4.0d year bounds.  
-* The selected month's name is the tab's title (e.g. "December 2026").  
+* The selected month's name is the tab's title (e.g. "December 2026"). The title has a fixed width, that of the longest month name at the current text size, so `‹`, the dropdown and `›` stay put when the month changes.  
+* At the right of the month bar: **Group by** `Account` · `Section` (a two-part switch, remembered in prefs; default Account) and the **Type filter** (`All types`, then the types the month's rows use, sorted case-insensitively). Picking a type shows only its rows; groups and sections left empty are hidden, and group and section totals count only the rows shown. When the month has no row of the picked type, the filter goes back to All types.  
 * Totals, as **stat cards**: **Checking** (carried-forward checking balance on day 1, §7a), **Income**, **Expenses**, **Left over** (= Income − Expenses; green when ≥ \$0, red below), **End checking** (= Checking \+ Left over; equals the next month's Checking when every payment is within what's owed), and **Paid / Due**: the share of Expenses marked Paid as a percentage and a bar, with the Paid and Due amounts under it. Expenses \= checking outflows only (§4.0b). Hovering a card explains its figure.  
-* **One month table** holds the whole month. Fixed sections are top-level rows; entities are their children:  
+* **One month table** holds the whole month. Grouped by **Account** (the default), each account group is a top-level row with its entities as children (see Group by Account below). Grouped by **Section**, fixed sections are top-level rows; entities are their children:  
   1. Checking  
   2. Spent from Checking  
   3. Credit Cards  
@@ -300,13 +308,15 @@ One window: a **header** (logo, the three tab buttons Month · Projections · Se
 
 .
 
-* **Shared columns:** Name · Amount / Balance · Pay from / to · Day · Status · Detail · Notes.  
+* **Group by Account:** one account group per checking account, then per card, then per loan or other account (each by name, case-insensitive, then entity id), then **No account**. A checking group holds the account's own row first (its balance), then every bill paid from it (checking-paid expenses, card and loan payments) and every income deposited to it, so its whole month reads in date order. A card group holds its card charges (the card's own payment is in the group of the account it is paid from). Each entity is in exactly one group. In this view Amount / Balance shows money out as `−$X` and income as `+$X` (in the theme's `good` color); a checking account's own row shows its balance unsigned. The group row shows Money in − Money out in Amount / Balance (green above \$0, red below) and in Detail "in \$X · out \$Y", plus for a checking group "start → end" (day-1 balance → balance after everything is paid as shown; for one checking account this equals End checking). With a Type filter that hides a checking account's own row, the start → end part is left out. The stat cards and totals are the same in both groupings.  
+* **Sorting:** clicking a column heading sorts the rows inside every group or section by that column (again: reversed); groups and sections themselves keep their order. Default: Day, ascending. Day sorts by the clamped day (§4.0a), with a checking account's own row first; Amount / Balance by the value (by Account: money out most negative first, then money in); text columns case-insensitively with blanks last. Ties keep the §5.1 order (day, then name, then entity id). The sort holds across refreshes for the session; it isn't saved.  
+* **Shared columns:** Name · Type · Amount / Balance · Pay from / to · Day · Status · Detail · Notes. Type is the entity's type name, drawn as a Type chip colored by kind (checking blue, expense orange, card purple, loan rose, income green; Light and Dark each have their own pair), so the text is always there and color is never the only signal.  
   Name shows a `⚠` mark (with a tooltip naming the overlap) when two entities with the same name are both shown in the selected month (§4.0c).  
   Detail holds what differs per kind: category (expenses and card charges), card charges total (cards, as "auto \$X"), balance (loans), blank (income). Checking rows show the carried-forward balance (§7a) in Amount / Balance and "as of \<YYYY-MM\>" (the as-of month) or "carried from \<YYYY-MM\>" (later months) in Detail; loans show their carried-forward balance in Detail. A card's balance appears only in its Edit dialog and the What-if dialog.  
 * Only **shown** entities are listed (§1.2): yearly items only in their own month (`due_month` / `deposit_month`).  
-* Rows within a section are ordered by day (clamped, §4.0a), then name (case-insensitive, `str.casefold`), then entity id. Checking rows are ordered by name (case-insensitive, `str.casefold`), then entity id.  
-* Each section row shows its total in the Amount / Balance column: Checking \= sum of balances; Spent from Checking, Charged to Cards, Income \= sum of amounts in effect; Credit Cards, Loans \= sum of payments in effect (a card on Auto counts its card charges). Clicking a section row's arrow (or double-clicking the row) toggles it; `Expand all` / `Collapse all` loop over the section rows. Open/closed state is remembered (§8); sections default to open. The table's own scrollbar handles overflow.  
-* Buttons: `+ Add` (pick type, then the Edit dialog for the new entity), `Edit`, `Delete`, `Deactivate…`, `Run Audit`. `Edit`, `Delete` and `Deactivate…` (and the keys `Enter`, `F2`, `Space`, `n`, `Delete`) act only on a selected entity row: with a section row or nothing selected, the buttons are disabled and the keys do nothing. The month table and the findings list select one row at a time.  
+* Unsorted (before any heading click), rows within a section are ordered by day (clamped, §4.0a), then name (case-insensitive, `str.casefold`), then entity id. Checking rows are ordered by name (case-insensitive, `str.casefold`), then entity id.  
+* Each section row shows its total in the Amount / Balance column: Checking \= sum of balances; Spent from Checking, Charged to Cards, Income \= sum of amounts in effect; Credit Cards, Loans \= sum of payments in effect (a card on Auto counts its card charges). Clicking a section or account group row's arrow (or double-clicking the row) toggles it; `Expand all` / `Collapse all` loop over the top-level rows. Open/closed state is remembered per section and per account group (§8); both default to open. The table's own scrollbar handles overflow.  
+* Buttons: `+ Add` (pick type, then the Edit dialog for the new entity), `Edit`, `Delete`, `Deactivate…`, `Bi-weekly…`, `Run Audit`, each in its button tone (§5.1a). `Edit`, `Delete` and `Deactivate…` (and the keys `Enter`, `F2`, `Space`, `n`, `Delete`) act only on a selected entity row: with a section row or nothing selected, the buttons are disabled and the keys do nothing. The month table and the findings list select one row at a time.  
 * **Audit panel:** below the month table in a vertical splitter, hidden until `Run Audit` and collapsible (`Hide`, or `Ctrl+Shift+A`, §5.1b). Findings are a small table (finding type · item · detail); the action buttons (`Add as entity`, `Update amount`, `Sync balance`, `Ignore`, `Unignore`) act on the selected finding and enable only when they apply (`Unignore` only on an ignored finding while "Show ignored" is on; `Add as entity`, `Update amount` and `Sync balance` not while the findings are out of date, §6.4).
 
 **Projections**
@@ -325,11 +335,13 @@ One window: a **header** (logo, the three tab buttons Month · Projections · Se
 ## **5.1a Appearance & accessibility**
 
 * **Text size:** `A−` / `A+` buttons in the header, one point per press, range 8–32 pt, `A` resets to the default (11 pt); the current size shows beside them. Buttons disable at the bounds. Shortcuts `Ctrl+Minus`, `Ctrl+Plus`/`Ctrl+Equal`, `Ctrl+0`; they don't fire while typing in an entry. Tooltips show on hover and on keyboard focus.  
+* **Font family** falls back to each system's own UI font when Inter, Noto Sans, Cantarell and DejaVu Sans are missing: Segoe UI on Windows, the system font (then Helvetica Neue) on macOS.  
 * **Fonts:** one base size in points for the whole app (the application font and the style sheet); headings, titles and stat-card figures scale from it. Covers labels, buttons, entries, menus, the header, table cells and headings, tooltips and chart text. Table row heights and column widths follow the font metrics. Font family: Inter, else Noto Sans, Cantarell, DejaVu Sans, then the system sans-serif.  
-* **Theme:** a two-part switch `Light` · `Dark` in the header, the current theme selected; a change applies at once to every tab and any open dialog, without rebuilding widgets. The Qt `Fusion` style is used everywhere, with one application style sheet built from the palette. All colors come from one semantic palette per theme (bg, surface, surface_alt, text, muted, border, accent, accent_text, selection, hover, focus, paid / paid_bg, due / due_bg, due_row, warn, good, series1–series6); charts and painted cells read the same palette. Chart lines use series1–series6, cycled per checking account (the total-debt line uses series4); What-if is solid and Baseline dashed in the same series color. Text pairs meet 4.5:1 contrast. The pairs: text, muted, warn and good on bg, surface and surface_alt; accent on surface; accent_text on accent; text on selection; text and warn on the `due_row` tint; paid on paid_bg; due on due_bg. Series colors meet 3:1 against bg and surface. Default theme (first run or no valid saved value): Light. Shortcut `Ctrl+T` toggles Light/Dark; like the text-size shortcuts, it doesn't fire while typing in an entry (§5.1b).  
+* **Theme:** a two-part switch `Light` · `Dark` in the header, the current theme selected; a change applies at once to every tab and any open dialog, without rebuilding widgets. The Qt `Fusion` style is used everywhere, with one application style sheet built from the palette. All colors come from one semantic palette per theme (bg, surface, surface_alt, text, muted, border, accent, accent_text, selection, hover, focus, paid / paid_bg, due / due_bg, due_row, warn, good, edit / edit_bg, tool / tool_bg, danger_bg, series1–series6, and a Type chip pair per kind); charts and painted cells read the same palette. Chart lines use series1–series6, cycled per checking account (the total-debt line uses series4); What-if is solid and Baseline dashed in the same series color. Text pairs meet 4.5:1 contrast. The pairs: text, muted, warn and good on bg, surface and surface_alt; accent on surface; accent_text on accent; text on selection; text and warn on the `due_row` tint; paid on paid_bg; due on due_bg; edit on edit_bg, tool on tool_bg and warn on danger_bg, and each on its hover tint; each Type chip's text on its fill. Series colors meet 3:1 against bg and surface. Default theme (first run or no valid saved value): Light. Shortcut `Ctrl+T` toggles Light/Dark; like the text-size shortcuts, it doesn't fire while typing in an entry (§5.1b).  
+* **Buttons** are colored by what they do (button tone), the same in every tab and dialog: **primary**, filled accent (`+ Add`, `Save`, `Go`, `Next`, Types `Add`, `Save path`); **edit**, blue text on a soft blue fill (`Edit`, `Deactivate…`, `Bi-weekly…`, Types `Rename`, `Types…`, `Change start month…`, `Reset to auto`, `Use this payment`, `Add as entity`, `Update amount`, `Sync balance`); **tool**, teal on soft teal (`Run Audit`, `Run again`, `What-if…`, `Import from GnuCash…`, `Import budget spreadsheet…`, `Export JSON…`, `Import JSON…`, `Restore backup…`); **danger**, red on soft red (`Delete`, Types `Remove`, `Reset all data…`); everything else (`Cancel`, `Hide`, `Ignore`, `Collapse all`, `Select all`, `‹` / `›`, `A−` / `A` / `A+`, `Browse…`) is plain. A tinted button's border is its text color mixed 35 % into its fill, and its hover fill 12 %. Disabled buttons of every tone look the same (muted text on bg).  
 * Text-size and theme shortcuts also work inside an open dialog (with focus on a widget that isn't an entry).  
 * **Remembered:** see §8.  
-* **DPI:** Qt 6 high-DPI scaling stays on (fractional factors passed through); fonts in points; padding in `em` scales with the text. X11 only.  
+* **DPI:** Qt 6 high-DPI scaling stays on (fractional factors passed through); fonts in points; padding in `em` scales with the text. The same on X11, macOS (Retina) and Windows (125 % / 150 % scaling).  
 * **Overflow:** the month table and the audit list scroll with their own scrollbars (mouse wheel and keyboard). The Settings and Projections tabs scroll if needed. Dialogs fit on screen: a dialog whose content is taller than the screen scrolls its content area (mouse wheel and keyboard); its buttons stay visible.  
 * **Dialogs:** modal edit dialogs keep focus inside, start on the first field, close on `Escape`, and return focus to where it came from. Each has a title, short explanation, its fields, and a button row with `Cancel` and the main (accent) button on the right.  
 * **Tooltips:** every button and field has one; buttons with a shortcut name it.
@@ -543,15 +555,21 @@ Daily warnings (below \$0, over limit) on consecutive days are grouped into one 
 
 # **8\. Storage**
 
-Files, following the XDG convention. Each base directory comes from `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME` or `$XDG_STATE_HOME` when set (tests use this to point at temp dirs), else the defaults below:
+Files live in three folders per system: **data** (database, backups, lock), **config** (prefs) and **state** (log). On every system, `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME` or `$XDG_STATE_HOME`, when set, replaces its folder with `<variable>/budgetbuddy` (tests use this to point at temp dirs). Otherwise:
 
-| File | Where |
+| Folder | Linux (XDG) | macOS | Windows |
+| :---- | :---- | :---- | :---- |
+| data | `~/.local/share/budgetbuddy` | `~/Library/Application Support/BudgetBuddy` | `%APPDATA%\BudgetBuddy` |
+| config | `~/.config/budgetbuddy` | `~/Library/Application Support/BudgetBuddy` | `%APPDATA%\BudgetBuddy` |
+| state | `~/.local/state/budgetbuddy` | `~/Library/Logs/BudgetBuddy` | `%LOCALAPPDATA%\BudgetBuddy\Logs` |
+
+| File | Folder and name |
 | :---- | :---- |
-| Database | `~/.local/share/budget/budget.db` |
-| Backups (up to 3\) | `~/.local/share/budget/budget.db.bak.1` – `.3` |
-| Lock | `~/.local/share/budget/budget.lock` |
-| Prefs | `~/.config/budget/prefs.json` |
-| Log | `~/.local/state/budget/budget.log` |
+| Database | data / `budgetbuddy.db` |
+| Backups (up to 3\) | data / `budgetbuddy.db.bak.1` – `.3` |
+| Lock | data / `budgetbuddy.lock` |
+| Prefs | config / `prefs.json` |
+| Log | state / `budgetbuddy.log` |
 
 **App data** — `budget.db` (SQLite):
 
@@ -565,13 +583,13 @@ Files, following the XDG convention. Each base directory comes from `$XDG_DATA_H
 * `settings` (GnuCash book path, match window days, default tolerance pct and abs, stale\_months, `schema_version`)  
 * On start, a newer app migrates an older database in place (numbered migration steps, after the start-up backup in "Data safety"). An older app refuses a newer database with a clear message.
 
-**Single instance:** the app holds an exclusive, non-blocking `fcntl.flock` on `budget.lock` for as long as it runs (the OS releases it on exit or crash, so there are no stale locks). The process id is written into the file for information only. A second copy can't take the lock, shows "Budget is already open" and exits.
+**Single instance:** the app holds an exclusive, non-blocking lock on `budgetbuddy.lock` for as long as it runs: `fcntl.flock` on Linux and macOS, `msvcrt.locking` on the file's first byte on Windows (the OS releases it on exit or crash, so there are no stale locks). On Linux and macOS the process id is written into the file for information only. A second copy can't take the lock, shows "Budget is already open" and exits.
 
 **Prefs** — `prefs.json`:
 
-* text size, theme, section open/closed state, last viewed month, projection horizon.  
+* text size, theme, grouping (`month_group`: "account" or "section"), section open/closed state, account group open/closed state (`groups_open`: group key → true / false, keys "account:<entity id>" and "none"), last viewed month, projection horizon.  
 * Atomic write on change; loaded before the window is shown.  
-* A missing or malformed file → all defaults. In a valid file, each bad value is handled for that key only: a bad text size is clamped to 8–32 (a non-integer one is rounded half up first; one that isn't a number gets the default, 11 pt); an invalid last viewed month (not `YYYY-MM` or outside the §4.0d year bounds) is treated as missing (the first-run month dialog is shown); any other bad value (theme, a horizon not in 3 / 6 / 12 / 24, section state) is set to its default.
+* A missing or malformed file → all defaults. In a valid file, each bad value is handled for that key only: a bad text size is clamped to 8–32 (a non-integer one is rounded half up first; one that isn't a number gets the default, 11 pt); an invalid last viewed month (not `YYYY-MM` or outside the §4.0d year bounds) is treated as missing (the first-run month dialog is shown); any other bad value (theme, a horizon not in 3 / 6 / 12 / 24, a grouping other than "account" / "section", section state) is set to its default; `groups_open` keeps only string keys with true / false values.
 
 **JSON export / import** covers the app data, including `schema_version` (not prefs).
 
@@ -598,7 +616,7 @@ Files, following the XDG convention. Each base directory comes from `$XDG_DATA_H
 
 **Privacy**
 
-* Notes can hold account hints. At start the app sets `umask 077`; its data, config and state directories are mode `0700`, and every file it creates (database, SQLite journal/WAL files, backups, lock, prefs, log, exports, the temp book copy) is mode `0600`.  
+* Notes can hold account hints. At start the app sets `umask 077`; its data, config and state directories are mode `0700`, and every file it creates (database, SQLite journal/WAL files, backups, lock, prefs, log, exports, the temp book copy) is mode `0600`. Windows has no such mode bits; there the files are private because they sit in the user's own `%APPDATA%` / `%LOCALAPPDATA%` folders.  
 * The export dialog says the file includes notes.
 
 **Errors and logging**
@@ -693,6 +711,9 @@ Each rule below gets at least one `unittest` case; window cases run offscreen or
 
 * First-run month dialog (empty field, validated, `Cancel` exits); opens on the last viewed month; `‹`/`›`; dropdown lists 12 months either side; `Alt+←` at 1900-01 and `Alt+→` at 2999-12 do nothing.  
 * Fixed section order; sections open by default; arrow toggles a section; empty sections hidden; rows by day, then name (case-insensitive: "amazon" sorts before "Bank"), then entity id (checking rows by name, case-insensitive, then entity id); section totals per §5.1; yearly items only in their month; Detail per kind; checking balance in Amount / Balance.  
+* Group by Account: default grouping; one group per account in the §5.1 order (checking, cards, loans, others, No account); a checking group holds its own row first, its bills (expenses, card and loan payments) and its income, a card group its card charges, and each entity is in exactly one group; Money in, Money out, start and end balance worked by hand (end = End checking for one checking account); money out shows `−$X`, income `+$X`, the checking row unsigned; the toggle switches both ways and is remembered across launches; group open/closed state remembered per group.  
+* Sorting and filtering: Day ascending by default, the checking row first; a heading click sorts inside each group or section and leaves the groups in place; Day reversed, Amount (signed by Account, as entered by Section), Name and Type orders worked by hand; ties keep day, name, id; the sort holds across a refresh; the Type filter lists the month's types, shows only that type in both groupings, recounts group totals and drops the start → end part when the checking row is hidden.  
+* Month title: the same width for every month name, `‹` doesn't move between months, and the width grows with the text size.  
 * Status: no saved status → all Due; `✓ Paid` / `● Due` text and Due row tint; card charges show On card; \$0 bills show `—`, don't toggle and aren't in totals; Paid \+ Due \= Expenses; Left over \= Income − Expenses; card charges excluded from grand totals.  
 * Editing: inline edits save at once; `Enter` and `Edit` open the dialog; `F2` inline-edits Amount / Balance; inline checking balance edit sets `balance_as_of`; inline-editing a loan row's Amount / Balance (the payment in effect) writes a payment row for the selected month; Edit dialog pre-fills Balance as of; dialog Cancel discards; cells outside the inline-editable list and section rows aren't editable; a checking row's blank Day and Pay from / to cells aren't editable; a double-click on Status or Notes acts once (one toggle / one popup); Edit, Delete, Deactivate disabled and `Enter`/`F2`/`Space`/`n`/`Delete` do nothing on a section row or with nothing selected.  
 * Book account picker: lists only eligible book accounts by full path, plus "None"; an already-linked BANK/CREDIT/LIABILITY book account isn't offered for another account; with no readable book it offers only the current link and "None"; the current link is always listed: "(not eligible)" when it fails a rule (e.g. now hidden), "(not in book)" by GUID when the book lacks it, by GUID alone with no readable book.  
@@ -754,7 +775,8 @@ Each rule below gets at least one `unittest` case; window cases run offscreen or
 * JSON: export→import round trip; import makes a backup first; invalid file or row changes nothing, backups included (no rotation); a file breaking a Types rule (duplicate type name in another case, an expense type without frequency, a card type with a frequency, no type left for a kind/frequency, an entity whose fields don't fit its type's kind), a §4.0d rule (two checking entities with the same `gnucash_account`), a schema constraint (a second `amount_history` row for one entity and month) or a stored invariant of §8 (an income month entry with `paid` \= 1, a NULL amount on a loan, a first `amount_history` row after `start_month`, a month `2026-13`, an `ignored` row with the wrong columns for its finding type, an `ignored` row with an empty/untrimmed/non-casefolded `description` or empty `book_account`, or duplicate `ignored` rows for the same scope) is refused; newer-schema export refused; older one migrated; the export dialog text mentions notes.  
 * Schema: a second `amount_history` row for the same entity and month, or a second `month_entries` row, is refused; a bill's month entry made only for a note has `paid` \= 0 (Due).  
 * Single instance: second launch exits with a message; a crashed instance's lock is released by the OS.  
-* Privacy: umask 077; directories 0700; database, journal, backups, lock, prefs, log, exports and temp book copy 0600\.  
+* Privacy: umask 077; directories 0700; database, journal, backups, lock, prefs, log, exports and temp book copy 0600 (mode checks skipped on Windows).  
+* Folders: Linux, macOS and Windows defaults per §8, worked out from a given platform, environment and home folder; the XDG variables win on every system.  
 * Errors: an exception shows the dialog and lands in the log; a write that would push the log past 1 MB drops the oldest whole lines, and the file stays ≤ 1 MB; a single 2 MB entry is cut to its last 1 MB of whole lines and is then the file's only content.  
 * No clock: projection and audit with the system date faked to different days give identical output.  
 * Prefs: missing or malformed file → defaults (Light, 11 pt); a bad value in a valid file is clamped or defaulted for that key only; last viewed month `2026-13` or `3000-01` shows the first-run month dialog; text size 12.5 becomes 13 and 40.0 becomes 32; a horizon of 5 becomes the default 12 (not clamped), and a bad theme becomes Light; atomic write; round trip.  
@@ -762,7 +784,7 @@ Each rule below gets at least one `unittest` case; window cases run offscreen or
 
 **Window (Qt, offscreen or `xvfb-run`)**
 
-* A+ then A− changes exactly one point; Reset returns to 11 pt after several changes; A− disabled at 8 pt and A+ at 32 pt; `Ctrl+Minus`, `Ctrl+Plus`, `Ctrl+Equal`, `Ctrl+0` and `Ctrl+T` work, including in an open dialog with focus off an entry; both themes switch live with state kept, including an open dialog; the `Light` · `Dark` switch shows the current theme, also after `Ctrl+T`; 4.5:1 contrast for every listed pair (§5.1a) in both palettes; 3:1 contrast of series1–series6 against bg and surface in both palettes; chart lines cycle series colors per checking account, What-if solid and Baseline dashed in the same color; each line has one point per charted day of the horizon (end-of-day balance), and the \$0 line uses `border`; restart with a temp config dir restores size and theme.  
+* A+ then A− changes exactly one point; Reset returns to 11 pt after several changes; A− disabled at 8 pt and A+ at 32 pt; `Ctrl+Minus`, `Ctrl+Plus`, `Ctrl+Equal`, `Ctrl+0` and `Ctrl+T` work, including in an open dialog with focus off an entry; both themes switch live with state kept, including an open dialog; the `Light` · `Dark` switch shows the current theme, also after `Ctrl+T`; 4.5:1 contrast for every listed pair (§5.1a) in both palettes; 3:1 contrast of series1–series6 against bg and surface in both palettes; each Type chip and each button tone (and its hover) meets 4.5:1; primary, edit, tool, danger and plain buttons have five different fills; the Month buttons carry their tones; chart lines cycle series colors per checking account, What-if solid and Baseline dashed in the same color; each line has one point per charted day of the horizon (end-of-day balance), and the \$0 line uses `border`; restart with a temp config dir restores size and theme.  
 * The audit panel collapses and expands, also with `Ctrl+Shift+A` (not while typing in an entry).  
 * Tooltips show on hover and on keyboard focus; each button with a shortcut shows it in its tooltip.  
 * The Settings tab scrolls at 32 pt.  
@@ -801,7 +823,9 @@ Each rule below gets at least one `unittest` case; window cases run offscreen or
 * Entities have start/end months instead of an `active` flag.  
 * Amount edits apply from the selected month on; past months keep their amounts (one `amount_history` table, shared with card overrides).  
 * Frequency lives on the type; a type's kind/frequency lock once used.  
-* Month tab \= one month table, fixed sections, shared columns, stat cards above it.  
+* Month tab \= one month table, shared columns, stat cards above it; grouped by account by default (so one account's month sorts by date), with the fixed sections one click away (v4.1, Dec 2026).  
+* The Type column shows the entity's type (the glossary's Type), not a new category word; the old grouping is called Section for the same reason.  
+* Buttons are colored by what they do (primary, edit, tool, danger, plain), never by tab.  
 * Notes popup per row: "This month" (e.g. confirmation \#) \+ "Always"; ○/● glyph in the Notes column.  
 * Status shown as a `✓ Paid` / `● Due` chip (text and color) with a Due row tint.  
 * Inline edits save at once; dialogs save on Save (What-if on Apply).  

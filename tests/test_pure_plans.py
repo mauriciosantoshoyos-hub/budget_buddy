@@ -436,9 +436,21 @@ class PrefsTests(unittest.TestCase):
                  "extra": 1}
         self.assertEqual(prefs_payload(given), {
             "text_size": 20, "theme": "light", "sections_open": default_prefs()["sections_open"],
-            "last_viewed_month": "2026-01", "horizon": 12,
+            "last_viewed_month": "2026-01", "horizon": 12, "month_group": "account", "groups_open": {},
         })
         self.assertEqual(given["text_size"], "20")  # the input is not changed
+
+    def test_month_group_and_groups_open(self):
+        # Group by Account is the default; only "account" / "section" are kept.
+        self.assertEqual(default_prefs()["month_group"], "account")
+        self.assertEqual([prefs_from_json({"month_group": v})["month_group"] for v in ("section", "account", "x", 3)],
+                         ["section", "account", "account", "account"])
+        # Only string keys with true/false survive; anything else is dropped.
+        got = prefs_from_json({"groups_open": {"account:1": False, "none": True, "account:2": "no"}})
+        self.assertEqual(got["groups_open"], {"account:1": False, "none": True})
+        self.assertEqual(prefs_from_json({"groups_open": [1]})["groups_open"], {})
+        saved = prefs_payload({"month_group": "section", "groups_open": {"account:3": False}})
+        self.assertEqual((saved["month_group"], saved["groups_open"]), ("section", {"account:3": False}))
 
 
 if __name__ == "__main__":

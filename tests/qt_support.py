@@ -94,6 +94,7 @@ class QtCase(unittest.TestCase):
 
         self.app = qt_app()
         self.conn = create_new_db()
+        self.addCleanup(self._close_db)  # before the temp folder goes: Windows can't delete an open file
         self.store = Store(self.conn)
         self.dialog_errors: list[BaseException] = []
         self.addCleanup(lambda: self.assertEqual(self.dialog_errors, []))
@@ -109,6 +110,7 @@ class QtCase(unittest.TestCase):
         self.lock.acquire()
         prefs = default_prefs()
         prefs["last_viewed_month"] = self.month
+        prefs["month_group"] = "section"  # the older tests read the fixed sections; Group by Account has its own
         prefs.update(prefs_over)
         self.theme = Theme(self.app, str(prefs["theme"]), int(prefs["text_size"]))
         self.prompts = FakePrompts()
@@ -122,6 +124,14 @@ class QtCase(unittest.TestCase):
         process()
         self.addCleanup(self._close)
         return self.win
+
+    def _close_db(self) -> None:
+        with contextlib.suppress(Exception):
+            self.conn.close()
+        lock = getattr(self, "lock", None)
+        if lock is not None:
+            with contextlib.suppress(Exception):
+                lock.release()
 
     def _close(self) -> None:
         with contextlib.suppress(Exception):

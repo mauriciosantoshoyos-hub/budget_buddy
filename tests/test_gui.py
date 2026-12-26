@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from budgetbuddy.errors import ValidationError
+from budgetbuddy.ui.logic import COLUMN_INDEX as COL
 from tests.qt_support import QtCase, children, process, seed_basic
 
 
@@ -128,9 +129,9 @@ class WindowTests(QtCase):
         win.refresh_all()
         self.select(rent.id)
         win.month_page.toggle_status()
-        self.assertEqual(self.item_of(rent.id).text(4), "✓ Paid")
+        self.assertEqual(self.item_of(rent.id).text(COL["status"]), "✓ Paid")
         win.undo_last()
-        self.assertEqual(self.item_of(rent.id).text(4), "● Due")
+        self.assertEqual(self.item_of(rent.id).text(COL["status"]), "● Due")
 
 
 class MonthTabTests(QtCase):
@@ -146,12 +147,12 @@ class MonthTabTests(QtCase):
         self.assertIn("Expenses $900.00", page.totals_text)
         self.assertEqual(page.stat_cards["left_over"].value.text(), "−$900.00")
         self.assertEqual(page.stat_cards["left_over"].value.property("tone"), "warn")
-        self.assertEqual(self.item_of(card.id).text(4), "—")  # a $0 card on auto
+        self.assertEqual(self.item_of(card.id).text(COL["status"]), "—")  # a $0 card on auto
         item = self.item_of(rent.id)
         self.select(rent.id)
-        page._clicked(item, 4)
+        page._clicked(item, COL["status"])
         process()
-        self.assertEqual(self.item_of(rent.id).text(4), "✓ Paid")
+        self.assertEqual(self.item_of(rent.id).text(COL["status"]), "✓ Paid")
         self.assertEqual(page.paid_bar.value(), 1000)
 
     def test_buttons_follow_the_selection(self):
@@ -196,7 +197,7 @@ class MonthTabTests(QtCase):
         self.select(rent.id)
         page.tree.setFocus()
         self.key(page.tree, Qt.Key.Key_Space)
-        self.assertEqual(self.item_of(rent.id).text(4), "✓ Paid")
+        self.assertEqual(self.item_of(rent.id).text(COL["status"]), "✓ Paid")
         with mock.patch.object(page, "edit") as edit:
             self.key(page.tree, Qt.Key.Key_Return)
         edit.assert_called_once()
@@ -351,7 +352,7 @@ class MonthTabTests(QtCase):
                                 (rent.id,)).fetchone()
         self.assertEqual(row["note"], "conf 12")
         self.assertEqual(self.store.entity(rent.id).notes, "landlord")
-        self.assertEqual(self.item_of(rent.id).text(6), "●")
+        self.assertEqual(self.item_of(rent.id).text(COL["notes"]), "●")
         self.assertIn("Always: landlord", win.month_page.selection_tip())
 
     def test_add_flow_creates_an_entity(self):

@@ -6,10 +6,11 @@ import json
 import os
 import sqlite3
 import stat
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from budgetbuddy import APP_NAME, SCHEMA_VERSION
 from budgetbuddy.applog import ensure_private_dir, ensure_private_file
@@ -120,35 +121,71 @@ class LockHeld(BudgetError):
 
 
 class InstanceLock:
+    """One copy of the app at a time: an exclusive lock on the lock file (§8 Single instance).
+
+    Unix (Linux, macOS) uses ``fcntl.flock``; Windows uses ``msvcrt.locking`` on the
+    file's first byte. Either way the system lets go when the process ends, even
+    after a crash, so a lock is never left stale.
+    """
+
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or lock_path()
-        self._fh = None
+        self._fh: TextIO | None = None
 
     def acquire(self) -> None:
+        """Take the lock and write this process id into the file; LockHeld if another copy has it."""
         ensure_private_dir(self.path.parent)
-        self._fh = open(self.path, "a+", encoding="utf-8")  # noqa: SIM115 - held open for the lock's lifetime
+        fh = open(self.path, "a+", encoding="utf-8")  # noqa: SIM115 - held open for the lock's lifetime
         os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
-        import fcntl
-
         try:
-            fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            self._fh.close()
-            self._fh = None
+            _lock_file(fh)
+        except OSError as exc:
+            fh.close()
             raise LockHeld(f"{APP_NAME} is already open") from exc
-        self._fh.seek(0)
-        self._fh.truncate()
-        self._fh.write(str(os.getpid()))
-        self._fh.flush()
+        self._fh = fh
+        if sys.platform != "win32":
+            # On Windows the locked first byte can't be rewritten through this
+            # handle's buffer reliably, and the id is for information only.
+            fh.seek(0)
+            fh.truncate()
+            fh.write(str(os.getpid()))
+            fh.flush()
 
     def release(self) -> None:
-        if self._fh is None:
+        """Let go of the lock (safe to call twice)."""
+        fh, self._fh = self._fh, None
+        if fh is None:
             return
+        try:
+            _unlock_file(fh)
+        finally:
+            fh.close()
+
+
+def _lock_file(fh: TextIO) -> None:
+    """Lock ``fh`` exclusively without waiting; OSError when another process holds it."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
         import fcntl
 
-        fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
-        self._fh.close()
-        self._fh = None
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_file(fh: TextIO) -> None:
+    """Undo :func:`_lock_file`."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def connect(path: Path | None = None, *, readonly: bool = False) -> sqlite3.Connection:

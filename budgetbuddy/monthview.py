@@ -66,6 +66,7 @@ class MonthRow:
     notes_glyph: str
     overlap: bool
     overlap_with: tuple[str, ...] = ()
+    type_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +280,12 @@ def type_label(data: BudgetData, ent: Entity) -> str:
     return found.name
 
 
+def _type_name(data: BudgetData, ent: Entity) -> str:
+    """Return the name of ``ent``'s type, or "" when the type is unknown (the Type column)."""
+    found = next((t for t in data.types if t.id == ent.type_id), None)
+    return found.name if found is not None else ""
+
+
 def month_entry(data: BudgetData, entity_id: int, month: str) -> MonthEntry | None:
     """Return the entity's status and this-month note for ``month``, or None when none is stored."""
     return data.month_entries.get((entity_id, month))
@@ -398,6 +405,7 @@ def _row(
         notes_glyph=_notes_glyph(data, ent, month),
         overlap=bool(overlap_with),
         overlap_with=overlap_with,
+        type_name=_type_name(data, ent),
     )
 
 
@@ -462,3 +470,148 @@ def build_month(data: BudgetData, month: str) -> MonthView:
             built[section].append(_row(data, ent, section, month, rolled, capped, same))
     rows = {key: tuple(sorted(built[key], key=lambda r: _sort_key(r, month))) for key in SECTIONS}
     return MonthView(rows=MappingProxyType(rows), totals=_totals(rows))
+
+
+# -- Group by Account (§5.1) -------------------------------------------------
+
+NO_ACCOUNT_KEY = "none"
+NO_ACCOUNT_TITLE = "No account"
+_ACCOUNT_RANK = {"checking": 0, "card": 1, "loan": 2}
+
+
+@dataclass(frozen=True, slots=True)
+class AccountGroup:
+    """One account's rows in the Group by Account view (§5.1, glossary: Account group).
+
+    key: "account:<id>", or "none" for rows with no known account.
+    title: the account's name ("No account" for the "none" group).
+    account_kind: the account's kind, or None.
+    rows: the group's rows; a checking account's own row comes first.
+    money_in / money_out: cents deposited to / paid from the account this month
+        (income in; bills and card charges out; $0 rows add nothing).
+    start_balance / end_balance: for a checking account whose own row is in ``rows``,
+        its balance on day 1 and start + in − out (if everything is paid as shown);
+        None otherwise (other accounts, or a Type filter that hides the account's row).
+    """
+
+    key: str
+    title: str
+    account_kind: str | None
+    rows: tuple[MonthRow, ...]
+    money_in: int
+    money_out: int
+    start_balance: int | None
+    end_balance: int | None
+
+    @property
+    def net(self) -> int:
+        """Money in − money out, in cents (the group row's Amount)."""
+        return self.money_in - self.money_out
+
+
+def account_of(row: MonthRow) -> int | None:
+    """Return the id of the account ``row`` belongs to in the Group by Account view.
+
+    Args:
+        row: a Month tab row.
+
+    Returns:
+        A checking account's own id; an income's Deposit to; any other row's Pay from
+        (None when unset).
+    """
+    ent = row.entity
+    if ent.kind == "checking":
+        return ent.id
+    if ent.kind == "income":
+        return ent.deposit_to
+    return ent.pay_from
+
+
+def signed_amount(row: MonthRow) -> int | None:
+    """Return the row's amount as money in (+) or out (−) of its account.
+
+    Args:
+        row: a Month tab row.
+
+    Returns:
+        Income: +amount. A checking account's own row: its balance, unsigned (None
+        when unset). Everything else: −amount. None when the row has no amount.
+    """
+    if row.amount_cents is None:
+        return None
+    if row.entity.kind in ("income", "checking"):
+        return row.amount_cents
+    return -row.amount_cents
+
+
+def _group_rank(data: BudgetData, account_id: int | None) -> tuple[int, str, int]:
+    """Return where an account's group goes: checking, cards, loans, others, then No account."""
+    found = entity_by_id(data, account_id) if account_id is not None else None
+    if found is None or account_id is None:
+        return (9, "", 0)
+    return (_ACCOUNT_RANK.get(found.kind, 3), found.name.casefold(), account_id)
+
+
+def _account_group(data: BudgetData, account_id: int | None, rows: tuple[MonthRow, ...]) -> AccountGroup:
+    """Return the AccountGroup of ``account_id`` holding ``rows``."""
+    found = entity_by_id(data, account_id) if account_id is not None else None
+    own = [r for r in rows if r.entity.kind == "checking"]
+    others = [r for r in rows if r.entity.kind != "checking"]
+    money_in = sum(r.amount_cents or 0 for r in others if r.entity.kind == "income")
+    money_out = sum(r.amount_cents or 0 for r in others if r.entity.kind != "income" and r.status != STATUS_ZERO)
+    start = own[0].amount_cents if own else None
+    if found is None:
+        return AccountGroup(NO_ACCOUNT_KEY, NO_ACCOUNT_TITLE, None, tuple(own + others),
+                            money_in, money_out, None, None)
+    checking = found.kind == "checking"
+    return AccountGroup(
+        key=f"account:{found.id}",
+        title=found.name,
+        account_kind=found.kind,
+        rows=tuple(own + others),
+        money_in=money_in,
+        money_out=money_out,
+        start_balance=(start or 0) if checking and own else None,
+        end_balance=(start or 0) + money_in - money_out if checking and own else None,
+    )
+
+
+def account_groups(data: BudgetData, rows: tuple[MonthRow, ...]) -> tuple[AccountGroup, ...]:
+    """Return ``rows`` grouped by the account they move money in or out of (§5.1).
+
+    Args:
+        data: the snapshot the accounts are looked up in.
+        rows: the rows to group (every row of a MonthView, or the ones a Type filter keeps).
+
+    Returns:
+        One group per account that has a row, in order: checking accounts, cards,
+        loans, other accounts (each by name, then id), then "No account" for rows
+        whose account is unset or not in ``data``. Each entity is in exactly one group,
+        and rows keep the order they came in (a checking account's own row first).
+    """
+    by_account: dict[int | None, tuple[MonthRow, ...]] = {}
+    for row in rows:
+        account = account_of(row)
+        if account is not None and entity_by_id(data, account) is None:
+            account = None
+        by_account[account] = by_account.get(account, ()) + (row,)
+    order = sorted(by_account, key=lambda a: _group_rank(data, a))
+    return tuple(_account_group(data, a, by_account[a]) for a in order)
+
+
+def all_rows(view: MonthView) -> tuple[MonthRow, ...]:
+    """Return every row of ``view``, section by section in display order."""
+    return tuple(r for key in SECTIONS for r in view.rows[key])
+
+
+def type_names(rows: tuple[MonthRow, ...]) -> tuple[str, ...]:
+    """Return the Type names that ``rows`` use, sorted case-insensitively (the Type filter's choices)."""
+    return tuple(sorted({r.type_name for r in rows if r.type_name}, key=str.casefold))
+
+
+def with_type(rows: tuple[MonthRow, ...], type_name: str | None) -> tuple[MonthRow, ...]:
+    """Return the rows of type ``type_name``; every row when it is None or ""."""
+    if not type_name:
+        return rows
+    return tuple(r for r in rows if r.type_name == type_name)
+

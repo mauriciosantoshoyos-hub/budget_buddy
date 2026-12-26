@@ -151,8 +151,18 @@ def set_tone(lbl: QLabel, tone: str) -> None:
 
 
 def button(text: str, tip: str = "", on_click: Callable[[], object] | None = None, *,
-           primary: bool = False, danger: bool = False) -> QPushButton:
-    """Return a push button with a tooltip; ``primary`` makes it the accent button."""
+           primary: bool = False, danger: bool = False, tone: str = "") -> QPushButton:
+    """Return a push button with a tooltip, colored by what it does (§5.1a Buttons).
+
+    Args:
+        text: the button's label.
+        tip: its tooltip (name the shortcut, if any).
+        on_click: called with no arguments when it is clicked.
+        primary: the filled accent button (add, save, go on).
+        danger: the red button (delete, remove, reset).
+        tone: "edit" (blue: change the selected item) or "tool" (teal: check or bring in
+            data); "" is the plain button (cancel, show, hide, select).
+    """
     btn = QPushButton(text)
     btn.setAutoDefault(False)
     if tip:
@@ -161,6 +171,8 @@ def button(text: str, tip: str = "", on_click: Callable[[], object] | None = Non
         btn.setProperty("primary", True)
     if danger:
         btn.setProperty("danger", True)
+    if tone:
+        btn.setProperty("tone", tone)
     if on_click is not None:
         btn.clicked.connect(lambda _checked=False: on_click())
     return btn

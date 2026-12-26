@@ -15,13 +15,22 @@ from typing import Any
 
 from budgetbuddy.model import Entity
 from budgetbuddy.money import format_money
-from budgetbuddy.months import FIRST_MONTH, LAST_MONTH, YEAR_MAX, YEAR_MIN, split_month
+from budgetbuddy.months import (
+    FIRST_MONTH,
+    LAST_MONTH,
+    YEAR_MAX,
+    YEAR_MIN,
+    clamp_day,
+    split_month,
+)
 from budgetbuddy.monthview import (
     SECTIONS,
     STATUS_DUE,
+    AccountGroup,
     MonthRow,
     MonthTotals,
     month_entry,
+    signed_amount,
 )
 from budgetbuddy.projection import DayPoint, Payoff, Simulation
 from budgetbuddy.snapshot import BudgetData
@@ -33,8 +42,10 @@ MONTH_NAMES = (
 SHORT_MONTHS = tuple(m[:3] for m in MONTH_NAMES)
 
 # Month table columns, in order (§5.1 shared columns).
-MONTH_COLUMNS = ("name", "amount", "pay", "day", "status", "detail", "notes")
-MONTH_HEADINGS = ("Name", "Amount / Balance", "Pay from / to", "Day", "Status", "Detail", "Notes")
+MONTH_COLUMNS = ("name", "type", "amount", "pay", "day", "status", "detail", "notes")
+MONTH_HEADINGS = ("Name", "Type", "Amount / Balance", "Pay from / to", "Day", "Status", "Detail", "Notes")
+COLUMN_INDEX = {key: i for i, key in enumerate(MONTH_COLUMNS)}
+GROUPING_LABELS = {"account": "Account", "section": "Section"}
 
 KIND_LABELS = {
     "checking": "Checking account",
@@ -184,7 +195,7 @@ class RowTexts:
     tooltip_name / tooltip_notes: the ⚠ overlap and notes tooltips ("" for none).
     """
 
-    cells: tuple[str, str, str, str, str, str, str]
+    cells: tuple[str, str, str, str, str, str, str, str]
     due: bool
     tooltip_name: str
     tooltip_notes: str
@@ -207,7 +218,14 @@ def notes_tooltip(data: BudgetData, ent: Entity, month: str) -> str:
     return "\n".join(lines)
 
 
-def row_texts(row: MonthRow, card_override: bool, notes_tip: str) -> RowTexts:
+def signed_money(cents: int) -> str:
+    """Return money in (+$12.00) or out (−$12.00) of an account; $0.00 has no sign."""
+    if cents > 0:
+        return "+" + format_money(cents)
+    return display_money(cents)
+
+
+def row_texts(row: MonthRow, card_override: bool, notes_tip: str, grouping: str = "section") -> RowTexts:
     """Return how one Month row is shown (§5.1, §4.1, §5.3).
 
     Args:
@@ -215,14 +233,23 @@ def row_texts(row: MonthRow, card_override: bool, notes_tip: str) -> RowTexts:
         card_override: True when a card has a payment set by hand this month,
             so its amount shows "(edited)".
         notes_tip: the row's notes tooltip (see :func:`notes_tooltip`).
+        grouping: "section" shows amounts as entered; "account" shows them as money
+            in (+) or out (−) of the account, a checking account's balance unsigned.
     """
     name = ("⚠ " if row.overlap else "") + row.entity.name
-    amount = "" if row.amount_cents is None else format_money(row.amount_cents)
+    signed = signed_amount(row) if grouping == "account" else row.amount_cents
+    if signed is None:
+        amount = ""
+    elif grouping == "account" and row.entity.kind != "checking":
+        amount = signed_money(signed)
+    else:
+        amount = format_money(signed)
     if row.entity.kind == "card" and row.amount_cents is not None and card_override:
-        amount = f"{format_money(row.amount_cents)} (edited)"
+        amount = f"{amount} (edited)"
     overlap = ("Same name, shown this month: " + "; ".join(row.overlap_with)) if row.overlap_with else ""
     cells = (
         name,
+        row.type_name,
         amount,
         row.pay_label,
         "" if row.day is None else str(row.day),
@@ -231,6 +258,68 @@ def row_texts(row: MonthRow, card_override: bool, notes_tip: str) -> RowTexts:
         row.notes_glyph,
     )
     return RowTexts(cells=cells, due=row.status == STATUS_DUE, tooltip_name=overlap, tooltip_notes=notes_tip)
+
+
+def group_cells(group: AccountGroup) -> tuple[str, str, str, str, str, str, str, str]:
+    """Return the cells of an account group's row in the Group by Account view (§5.1).
+
+    Args:
+        group: the group from ``monthview.account_groups``.
+
+    Returns:
+        Name = the account; Amount = money in − money out; Detail = in and out, and
+        for a checking account its start and end balance. Other cells are blank.
+    """
+    parts = []
+    if group.money_in:
+        parts.append(f"in {format_money(group.money_in)}")
+    if group.money_out:
+        parts.append(f"out {format_money(group.money_out)}")
+    if group.start_balance is not None and group.end_balance is not None:
+        parts.append(f"{display_money(group.start_balance)} → {display_money(group.end_balance)}")
+    return (group.title, "", signed_money(group.net), "", "", "", " · ".join(parts), "")
+
+
+def _text_key(text: str) -> tuple[int, str]:
+    """Return a sort key that puts blank text last and compares the rest case-insensitively."""
+    return (1, "") if not text else (0, text.casefold())
+
+
+def row_sort_keys(row: MonthRow, month: str, grouping: str = "section") -> tuple[tuple[Any, ...], ...]:
+    """Return one sort key per Month table column for ``row`` (header click sorting, §5.1).
+
+    Args:
+        row: the row from ``monthview.build_month``.
+        month: the selected month (days past its end are clamped).
+        grouping: "account" sorts Amount by money in (+) / out (−) and puts a checking
+            account's own row first by Day; "section" sorts amounts as entered.
+
+    Returns:
+        Keys in :data:`MONTH_COLUMNS` order. Every key ends with the default order
+        (day, then name, then entity id), so ties keep the §5.1 order and blank
+        values sort last.
+    """
+    year, mon = split_month(month)
+    if row.entity.kind == "checking":
+        day = 0
+    elif row.day is not None:
+        day = clamp_day(year, mon, row.day)
+    else:
+        day = 99
+    base = (day, row.entity.name.casefold(), row.entity.id)
+    amount = signed_amount(row) if grouping == "account" else row.amount_cents
+    money: tuple[Any, ...] = (1, 0) if amount is None else (0, amount)
+    return (
+        (row.entity.name.casefold(), row.entity.id),
+        (*_text_key(row.type_name), *base),
+        (*money, *base),
+        (*_text_key(row.pay_label), *base),
+        base,
+        (*_text_key(row.status), *base),
+        (*_text_key(row.detail), *base),
+        (row.notes_glyph != "●", *base),
+    )
+
 
 
 @dataclass(frozen=True, slots=True)

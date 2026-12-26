@@ -197,7 +197,7 @@ class EntityDialog(Dialog):
                          tip="Override from this month on. Clear it to go back to Auto (pay the month's card charges).")
         self.reset_button: QPushButton = button(
             "Reset to auto", "Go back to Auto (pay the month's card charges) from this month on.",
-            lambda: pay.setText(""))
+            lambda: pay.setText(""), tone="edit")
         self.reset_button.setEnabled(amount_now is not None)
         self._under(self.reset_button)
 
@@ -208,7 +208,7 @@ class EntityDialog(Dialog):
                    tip="Shows the payment needed to finish by then.")
         self.helper = muted("")
         self.use_button = button("Use this payment", "Put the pay-off-by payment in the Payment field.",
-                                 self._use_suggestion)
+                                 self._use_suggestion, tone="edit")
         self._under(self.helper, fill=True)
         self._under(self.use_button)
         self.suggestion: int | None = None

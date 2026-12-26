@@ -102,15 +102,15 @@ class AuditPanel(QWidget):
         box.addWidget(self.tree, 1)
         bar = QHBoxLayout()
         self.btn_add = button("Add as entity", "Create an expense or income from this recurring transaction.",
-                              self.add_as_entity)
+                              self.add_as_entity, tone="edit")
         self.btn_update = button("Update amount", "Set this month's amount to the matched GnuCash amount.",
-                                 self.update_amount)
+                                 self.update_amount, tone="edit")
         self.btn_sync = button("Sync balance", "Set the balance to GnuCash's balance on day 1 of the selected month.",
-                               self.sync_balance)
+                               self.sync_balance, tone="edit")
         self.btn_ignore = button("Ignore", "Hide this finding (scope depends on the finding type).",
                                  self.toggle_ignore)
         self.btn_rerun = button("Run again", "Audit the selected month against the book again.", self.run,
-                                primary=True)
+                                tone="tool")
         for b in (self.btn_add, self.btn_update, self.btn_sync, self.btn_ignore):
             bar.addWidget(b)
         bar.addStretch(1)

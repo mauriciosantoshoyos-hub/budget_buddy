@@ -34,6 +34,8 @@ LEGACY_THEMES = {
     "solarized-dark": "dark",
     "high-contrast": "dark",
 }
+MONTH_GROUPS = ("account", "section")  # Month table: Group by Account / Section (§5.1)
+DEFAULT_MONTH_GROUP = "account"
 HORIZONS = (3, 6, 12, 24)
 DEFAULT_HORIZON = 12
 
@@ -75,6 +77,25 @@ def valid_horizon(value: Any) -> bool:
     return type(value) is int and value in HORIZONS
 
 
+def valid_month_group(value: Any) -> str:
+    """Return ``value`` when it is one of MONTH_GROUPS, else the default ("account").
+
+    value: the raw ``month_group`` from prefs (any JSON type).
+    """
+    return value if isinstance(value, str) and value in MONTH_GROUPS else DEFAULT_MONTH_GROUP
+
+
+def clean_groups_open(value: Any) -> dict[str, bool]:
+    """Return the usable part of a stored ``groups_open`` map (account group key -> open).
+
+    value: the raw ``groups_open`` from prefs (any JSON type). Only string keys with
+    true/false values are kept; anything else gives an empty map (every group open).
+    """
+    if not isinstance(value, dict):
+        return {}
+    return {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, bool)}
+
+
 def default_prefs() -> dict[str, Any]:
     """Return a new dict of the default prefs (the caller may change it)."""
     return {
@@ -90,6 +111,8 @@ def default_prefs() -> dict[str, Any]:
         },
         "last_viewed_month": None,
         "horizon": DEFAULT_HORIZON,
+        "month_group": DEFAULT_MONTH_GROUP,
+        "groups_open": {},
     }
 
 
@@ -135,6 +158,8 @@ def prefs_from_json(data: Any) -> dict[str, Any]:
         prefs["sections_open"] = merged
     if "last_viewed_month" in data:
         prefs["last_viewed_month"] = _load_last_month(data["last_viewed_month"])
+    prefs["month_group"] = valid_month_group(data.get("month_group"))
+    prefs["groups_open"] = clean_groups_open(data.get("groups_open"))
     return prefs
 
 
@@ -145,7 +170,7 @@ def prefs_payload(prefs: Mapping[str, Any]) -> dict[str, Any]:
         prefs: the prefs in use; invalid text size, theme or horizon fall back to defaults.
 
     Returns:
-        A new dict of the five stored keys.
+        A new dict of the seven stored keys.
     """
     return {
         "text_size": clamp_text_size(prefs.get("text_size", DEFAULT_TEXT_SIZE)),
@@ -153,6 +178,8 @@ def prefs_payload(prefs: Mapping[str, Any]) -> dict[str, Any]:
         "sections_open": prefs.get("sections_open") or default_prefs()["sections_open"],
         "last_viewed_month": prefs.get("last_viewed_month"),
         "horizon": prefs.get("horizon") if valid_horizon(prefs.get("horizon")) else DEFAULT_HORIZON,
+        "month_group": valid_month_group(prefs.get("month_group")),
+        "groups_open": clean_groups_open(prefs.get("groups_open")),
     }
 
 
