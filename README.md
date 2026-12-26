@@ -43,3 +43,7 @@ Window tests run offscreen (`QT_QPA_PLATFORM=offscreen`, set by the tests) and a
 | Log | `~/.local/state/budgetbuddy/budgetbuddy.log` |
 
 Each folder follows `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME` and `$XDG_STATE_HOME` when set.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
