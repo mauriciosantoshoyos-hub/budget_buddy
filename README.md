@@ -1,5 +1,7 @@
 # BudgetBuddy
 
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy_Me_a_Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/mauriciosarr)
+
 BudgetBuddy is a desktop app for planning monthly bills and paying down debt. List your checking accounts, bills, credit cards, loans and paychecks once, and it shows each month at a glance: what's paid, what's still due, and what's left over. It projects your checking balance and debts months ahead, warns before checking dips below $0 or a card goes over its limit, and shows when each card or loan will be paid off.
 
 If you keep your books in GnuCash, BudgetBuddy can read them (never write) to set itself up and to check that your plan matches what actually happened. Written in Python with PySide6 (Qt 6); runs on Linux and Guix (X11), in Light or Dark.
