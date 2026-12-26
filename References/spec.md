@@ -1,8 +1,8 @@
-# **Budget App — Spec (v3.5)**
+# **Budget App — Spec (v4.0)**
 
 # **1\. Goal**
 
-A simple desktop budgeting app (Python \+ tkinter) that replaces the monthly bills spreadsheet. It holds a small set of **entities** (accounts, debts, expenses, income), projects balances forward, and audits them against the GnuCash book so nothing real goes untracked.
+A simple desktop budgeting app (Python \+ PySide6 / Qt 6) that replaces the monthly bills spreadsheet. It holds a small set of **entities** (accounts, debts, expenses, income), projects balances forward, and audits them against the GnuCash book so nothing real goes untracked.
 
 Guiding rule: **simplicity**. One window (tabs), one database (plus its rotating backups), one small prefs file, a lock file and a log (§8), no server.
 
@@ -56,7 +56,12 @@ These words mean exactly this everywhere: spec, code (class, column and function
 | **—** | Status text of a bill whose amount in effect is \$0: not toggleable, not counted (§5.3). |
 | **Left over** | Income − Expenses for the month. |
 | **Month tab** | The tab showing the selected month's entities, totals and audit panel. |
-| **Section** | A fixed top-level row group in the Month tab's Treeview (§5.1). |
+| **Section** | A fixed top-level row group in the Month table (§5.1). |
+| **Month table** | The Month tab's one tree table: sections with their entities as children (§5.1). |
+| **Stat card** | A small card showing one total in large type (Month tab: Checking, Income, Expenses, Left over, End checking, Paid / Due; Projections tab: horizon totals). |
+| **Status chip** | The rounded label drawn in a bill's Status cell: **Paid** (green), **Due** (amber), **On card** (grey), or plain `—` (§5.3). |
+| **Light / Dark** | The two themes (§5.1a). Each is one palette of semantic colors. |
+| **Header** | The bar across the top of the window: logo, the tab buttons, `Light` · `Dark`, `A−` · `A` · `A+` and the text size (§5.1). |
 | **This-month note / Always note** | Per-month note on an entity / note shown in every month. |
 | **Projection** | Day-by-day simulation from a projection start over a horizon. Pure function; no clock. |
 | **Projection start** | The first month a projection simulates (chosen on the Projections tab). Not an entity's start month. |
@@ -122,11 +127,11 @@ These words mean exactly this everywhere: spec, code (class, column and function
 
 # **3\. Platform**
 
-* Python 3 standard library only (e.g. `tkinter`/`ttk`, `sqlite3`, `json`, `datetime`, `decimal`, `fcntl`, `gzip`, `tempfile`, `os`, `unittest`).  
-* Charts are drawn on a tk `Canvas` (no matplotlib): simple lines, so the theme palette and text size apply directly.  
-* Runs on Guix (X11). Launch: `python3 -m budget` or a single `budget` script.  
-* **Guix:** tkinter is in Python's separate `tk` output, so the environment needs `python` **and** `python:tk` (plus `xorg-server-xvfb` for GUI tests). A `manifest.scm` in the repo lists them; run with `guix shell -m manifest.scm -- python3 -m budget`.  
-* Tests use stdlib `unittest` (no pytest). GUI tests run under `xvfb-run`.
+* Python 3 standard library plus **PySide6** (Qt 6, LGPL, used as shared libraries) for the window. The calculation core (§9) imports no Qt.  
+* Charts are drawn with `QPainter` (no matplotlib, no QtCharts): simple lines with a soft fill, so the theme palette and text size apply directly.  
+* Runs on Guix (X11, the Qt `xcb` platform; any window manager, e.g. i3). Launch: `python3 -m budgetbuddy`.  
+* **Guix:** `manifest.scm` lists `python`, `python-pyside-6` and `xvfb-run`; `start.scm` pulls the repo, builds that environment with `guix shell -m manifest.scm` and starts the app (§9).  
+* Tests use stdlib `unittest` (no pytest). Window tests use Qt's `QtTest` and run offscreen (`QT_QPA_PLATFORM=offscreen`) or on a real X server under `xvfb-run`; they are skipped when PySide6 is missing.
 
 # **4\. Entities**
 
@@ -275,13 +280,14 @@ Shown in the loan's Edit dialog, next to the payment field. Hints only; they nev
 
 ## **5.1 Main window**
 
-One window with three tabs (ttk.Notebook):
+One window: a **header** (logo, the three tab buttons Month · Projections · Settings, then `Light` · `Dark` and `A−` · `A` · `A+` with the current text size) over the three tabs:
 
 **Month**
 
 * Month dropdown at the top; it opens on the last month you viewed (remembered in prefs), not on today's month. On first run (no saved month) a small dialog asks which month to start on and saves it: an empty `YYYY-MM` field (no clock), validated; `Cancel` exits the app. `‹` / `›` buttons beside the dropdown step one month back/forward; the dropdown lists 12 months either side of the selected month (no clock), within the §4.0d year bounds.  
-* Totals: **Checking** (carried-forward checking balance on day 1, §7a), **Income**, **Expenses**, **Paid**, **Due**, **Left over** (= Income − Expenses), **End checking** (= Checking \+ Left over; equals the next month's Checking when every payment is within what's owed). Expenses \= checking outflows only (§4.0b).  
-* **One `ttk.Treeview`** holds the whole month. Fixed sections are top-level rows; entities are their children:  
+* The selected month's name is the tab's title (e.g. "December 2026").  
+* Totals, as **stat cards**: **Checking** (carried-forward checking balance on day 1, §7a), **Income**, **Expenses**, **Left over** (= Income − Expenses; green when ≥ \$0, red below), **End checking** (= Checking \+ Left over; equals the next month's Checking when every payment is within what's owed), and **Paid / Due**: the share of Expenses marked Paid as a percentage and a bar, with the Paid and Due amounts under it. Expenses \= checking outflows only (§4.0b). Hovering a card explains its figure.  
+* **One month table** holds the whole month. Fixed sections are top-level rows; entities are their children:  
   1. Checking  
   2. Spent from Checking  
   3. Credit Cards  
@@ -299,15 +305,15 @@ One window with three tabs (ttk.Notebook):
   Detail holds what differs per kind: category (expenses and card charges), card charges total (cards, as "auto \$X"), balance (loans), blank (income). Checking rows show the carried-forward balance (§7a) in Amount / Balance and "as of \<YYYY-MM\>" (the as-of month) or "carried from \<YYYY-MM\>" (later months) in Detail; loans show their carried-forward balance in Detail. A card's balance appears only in its Edit dialog and the What-if dialog.  
 * Only **shown** entities are listed (§1.2): yearly items only in their own month (`due_month` / `deposit_month`).  
 * Rows within a section are ordered by day (clamped, §4.0a), then name (case-insensitive, `str.casefold`), then entity id. Checking rows are ordered by name (case-insensitive, `str.casefold`), then entity id.  
-* Each section row shows its total in the Amount / Balance column: Checking \= sum of balances; Spent from Checking, Charged to Cards, Income \= sum of amounts in effect; Credit Cards, Loans \= sum of payments in effect (a card on Auto counts its card charges). Clicking a section row's arrow toggles it; `Expand all` / `Collapse all` loop over the section rows. Open/closed state is remembered (§8); sections default to open. The Treeview's own scrollbar handles overflow.  
-* Buttons: `+ Add` (pick type, then the Edit dialog for the new entity), `Edit`, `Delete`, `Deactivate…`, `Run Audit`. `Edit`, `Delete` and `Deactivate…` (and the keys `Enter`, `F2`, `Space`, `n`, `Delete`) act only on a selected entity row: with a section row or nothing selected, the buttons are disabled and the keys do nothing. The Month Treeview and the findings list use `selectmode='browse'` (one row at a time).  
-* **Audit panel:** below the Treeview in a vertical `ttk.PanedWindow`, collapsible (also with `Ctrl+Shift+A`, §5.1b). Findings are a small Treeview (finding type · message); the action buttons (`Add as entity`, `Update amount`, `Sync balance`, `Ignore`, `Unignore`) act on the selected finding and enable only when they apply (`Unignore` only on an ignored finding while "Show ignored" is on; `Add as entity`, `Update amount` and `Sync balance` not while the findings are out of date, §6.4).
+* Each section row shows its total in the Amount / Balance column: Checking \= sum of balances; Spent from Checking, Charged to Cards, Income \= sum of amounts in effect; Credit Cards, Loans \= sum of payments in effect (a card on Auto counts its card charges). Clicking a section row's arrow (or double-clicking the row) toggles it; `Expand all` / `Collapse all` loop over the section rows. Open/closed state is remembered (§8); sections default to open. The table's own scrollbar handles overflow.  
+* Buttons: `+ Add` (pick type, then the Edit dialog for the new entity), `Edit`, `Delete`, `Deactivate…`, `Run Audit`. `Edit`, `Delete` and `Deactivate…` (and the keys `Enter`, `F2`, `Space`, `n`, `Delete`) act only on a selected entity row: with a section row or nothing selected, the buttons are disabled and the keys do nothing. The month table and the findings list select one row at a time.  
+* **Audit panel:** below the month table in a vertical splitter, hidden until `Run Audit` and collapsible (`Hide`, or `Ctrl+Shift+A`, §5.1b). Findings are a small table (finding type · item · detail); the action buttons (`Add as entity`, `Update amount`, `Sync balance`, `Ignore`, `Unignore`) act on the selected finding and enable only when they apply (`Unignore` only on an ignored finding while "Show ignored" is on; `Add as entity`, `Update amount` and `Sync balance` not while the findings are out of date, §6.4).
 
 **Projections**
 
-* Horizon, chart, warnings, payoff dates, what-if (see §7).
+* Projection start, horizon and `What-if…` at the top; stat cards for the horizon (income, paid out, interest, checking at end, debt at end) and the summary sentence; the checking and total-debt charts side by side; the Payoff list (with a **Progress** bar: the share of the Current balance paid off by the End balance); the By month table and the warnings (see §7).
 
-**Settings tab** (tab label "Settings")
+**Settings tab** (tab label "Settings"), laid out as cards: GnuCash book, Audit, Import, Your data and Keyboard shortcuts
 
 * GnuCash book path, `Import from GnuCash` wizard.  
 * Types dialog (§4.0).  
@@ -318,14 +324,15 @@ One window with three tabs (ttk.Notebook):
 
 ## **5.1a Appearance & accessibility**
 
-* **Text size:** `A−` / `A+` buttons in the tab bar, one point per press, range 8–32 pt, `Reset` to default (11 pt). Buttons disable at the bounds. Shortcuts `Ctrl+Minus`, `Ctrl+Plus`/`Ctrl+Equal`, `Ctrl+0`; they don't fire while typing in an entry. Tooltips show on hover and on keyboard focus.  
-* **Fonts:** named fonts (default, heading, table, monospace) with baseline sizes recorded once; one shared point offset is applied to all. Covers labels, buttons, entries, menus, notebook tabs, Treeview cells and headings, tooltips and chart text. Treeview row height is recomputed from font metrics.  
-* **Theme:** two radio buttons `Light` · `Dark` in the tab bar, the current theme selected; a change applies at once to every tab and any open dialog, without rebuilding widgets. Use ttk `clam` (check it exists) so colors are controllable; if `clam` is missing, use `default`, style all colors explicitly and log a warning. All colors come from one semantic palette (bg, surface, text, muted, border, accent, selection, focus, due, warn, series1–series6) with light and dark values; classic Tk widgets (Text, Canvas, Menu) are styled explicitly. Chart lines use series1–series6, cycled per checking account (the total-debt line uses series1); What-if is solid and Baseline dashed in the same series color. Text pairs meet 4.5:1 contrast. The pairs: text, muted, accent and warn on bg and on surface; text on selection; text on the `due` row tint. Series colors meet 3:1 against bg. Default theme (first run or no valid saved value): Light. Shortcut `Ctrl+T` toggles Light/Dark; like the text-size shortcuts, it doesn't fire while typing in an entry (§5.1b).  
+* **Text size:** `A−` / `A+` buttons in the header, one point per press, range 8–32 pt, `A` resets to the default (11 pt); the current size shows beside them. Buttons disable at the bounds. Shortcuts `Ctrl+Minus`, `Ctrl+Plus`/`Ctrl+Equal`, `Ctrl+0`; they don't fire while typing in an entry. Tooltips show on hover and on keyboard focus.  
+* **Fonts:** one base size in points for the whole app (the application font and the style sheet); headings, titles and stat-card figures scale from it. Covers labels, buttons, entries, menus, the header, table cells and headings, tooltips and chart text. Table row heights and column widths follow the font metrics. Font family: Inter, else Noto Sans, Cantarell, DejaVu Sans, then the system sans-serif.  
+* **Theme:** a two-part switch `Light` · `Dark` in the header, the current theme selected; a change applies at once to every tab and any open dialog, without rebuilding widgets. The Qt `Fusion` style is used everywhere, with one application style sheet built from the palette. All colors come from one semantic palette per theme (bg, surface, surface_alt, text, muted, border, accent, accent_text, selection, hover, focus, paid / paid_bg, due / due_bg, due_row, warn, good, series1–series6); charts and painted cells read the same palette. Chart lines use series1–series6, cycled per checking account (the total-debt line uses series4); What-if is solid and Baseline dashed in the same series color. Text pairs meet 4.5:1 contrast. The pairs: text, muted, warn and good on bg, surface and surface_alt; accent on surface; accent_text on accent; text on selection; text and warn on the `due_row` tint; paid on paid_bg; due on due_bg. Series colors meet 3:1 against bg and surface. Default theme (first run or no valid saved value): Light. Shortcut `Ctrl+T` toggles Light/Dark; like the text-size shortcuts, it doesn't fire while typing in an entry (§5.1b).  
 * Text-size and theme shortcuts also work inside an open dialog (with focus on a widget that isn't an entry).  
 * **Remembered:** see §8.  
-* **DPI:** read `tk scaling` and don't override it; fonts in positive points; spacing scales from font metrics. X11 only.  
-* **Overflow:** the Month Treeview and the audit list scroll with their own scrollbars (mouse wheel, incl. X11 Button-4/5, and keyboard). The Settings tab scrolls if needed. Dialogs fit on screen: a dialog whose content is taller than the screen scrolls its content area (mouse wheel incl. Button-4/5, and keyboard); its buttons stay visible.  
-* **Dialogs:** modal edit dialogs keep focus inside, start on the first field, close on `Escape`, and return focus to where it came from.
+* **DPI:** Qt 6 high-DPI scaling stays on (fractional factors passed through); fonts in points; padding in `em` scales with the text. X11 only.  
+* **Overflow:** the month table and the audit list scroll with their own scrollbars (mouse wheel and keyboard). The Settings and Projections tabs scroll if needed. Dialogs fit on screen: a dialog whose content is taller than the screen scrolls its content area (mouse wheel and keyboard); its buttons stay visible.  
+* **Dialogs:** modal edit dialogs keep focus inside, start on the first field, close on `Escape`, and return focus to where it came from. Each has a title, short explanation, its fields, and a button row with `Cancel` and the main (accent) button on the right.  
+* **Tooltips:** every button and field has one; buttons with a shortcut name it.
 
 ## **5.1b Keyboard**
 
@@ -333,13 +340,13 @@ All actions work without a mouse. Shortcuts are shown in button tooltips and in 
 
 * Month tab: `↑`/`↓` move, `←`/`→` collapse/expand a section, `Enter` opens the Edit dialog, `F2` inline-edits the Amount / Balance cell, `Space` toggle status, `n` notes, `Delete` delete, `Ctrl+N` add, `Alt+←`/`Alt+→` previous/next month (like `‹` / `›`; at the year bounds of §4.0d they do nothing), `Ctrl+Shift+A` collapses/expands the audit panel.  
 * Everywhere: `Ctrl+Z` undo, `Ctrl+1/2/3` switch tabs, text size (`Ctrl+Minus`, `Ctrl+Plus`/`Ctrl+Equal`, `Ctrl+0`) and theme (`Ctrl+T`) per §5.1a.  
-* Shortcuts never fire while typing in an entry. "Entry" \= any Entry, Combobox, Spinbox or Text widget.  
+* Shortcuts never fire while typing in an entry. "Entry" \= any line edit, editable combobox, spin box or multi-line text field.  
 * Dialog keys (`Enter`, `Escape`, `Ctrl+Enter`) are not shortcuts and work in every modal dialog: `Ctrl+Enter` \= Save / Apply (the dialog's main button); `Escape` \= Cancel (§5.1a); `Enter` activates the focused button and, in an Entry, Combobox or Spinbox, moves to the next field (in a Text widget it inserts a new line).  
 * While a modal dialog is open, only dialog keys (`Enter`, `Escape`, `Ctrl+Enter`) and (with focus off an entry) text-size and theme shortcuts work; all other app and tab shortcuts (`Ctrl+Z`, `Ctrl+1/2/3`, `Ctrl+N`, `Alt+←`/`Alt+→`, `Ctrl+Shift+A`, and Month-tab row keys) do nothing.
 
 ## **5.2 Editing ("editable at the push of a button")**
 
-* **Double-click** a row opens the Edit dialog (§4.0b); cells are not edited in place by clicking. **Inline edit:** `F2` on the selected row → an `Entry` over its Amount / Balance cell; `Enter` saves, `Escape` cancels. Section rows aren't editable.  
+* **Double-click** a row opens the Edit dialog (§4.0b); cells are not edited in place by clicking. **Inline edit:** `F2` on the selected row → a field over its Amount / Balance cell (with a hint beside it and any error under it); `Enter` saves, `Escape` cancels. Section rows aren't editable.  
 * Status and Notes cells react to a single click only (§5.3, §5.2a); a double-click on them does nothing extra.  
 * **Edit dialog:** the `Edit` button or `Enter` on a row opens the full Edit dialog for that entity.  
 * **Deactivate dialog (`Deactivate…`):** modal dialog (per §5.1a) with an `end_month` field pre-filled with the selected month, validated per §4.0d. If deactivating a `checking` or `card` with dependents running past `end_month`, it shows the §4.0 warning listing them. `Save` (or `Ctrl+Enter`) sets `end_month` as one undo step; `Cancel`/`Escape` discards.  
@@ -359,8 +366,8 @@ All actions work without a mouse. Shortcuts are shown in button tooltips and in 
 
 ## **5.2a Notes**
 
-* Every entity row has a **Notes** cell showing a text glyph: `○` when empty, `●` when the entity has a note for this month or an "Always" note. (Treeview cells can't hold buttons or images outside the tree column.)  
-* Clicking that cell (found with `identify_column`), or pressing `n` on a selected row, opens the **Notes** popup (modal, per §5.1a dialog rules) with two fields:  
+* Every entity row has a **Notes** cell showing a text glyph: `○` when empty, `●` when the entity has a note for this month or an "Always" note. It is drawn as a dot: a filled accent dot (●) or a hollow ring (○).  
+* Clicking that cell, or pressing `n` on a selected row, opens the **Notes** popup (modal, per §5.1a dialog rules) with two fields:  
   * **This month** — e.g. confirmation number, date paid. Stored per entity per month; other months don't see it.  
   * **Always** — general notes for the entity (account number hints, phone number, login site…). Shown in every month.  
 * `Save` (or `Ctrl+Enter`) saves both; `Cancel`/`Escape` discards.  
@@ -376,7 +383,7 @@ All actions work without a mouse. Shortcuts are shown in button tooltips and in 
 
 ## **5.3 Status**
 
-* Per-month status per bill, shown as text in the Status cell: `✓ Paid` or `● Due`. Treeview can't color a single cell, so a Due row also gets a light row tint (tag `due`) from the theme palette; Paid rows have no tint.  
+* Per-month status per bill, shown as a status chip in the Status cell: `✓ Paid` (green) or `● Due` (amber); the chip text stays, so color is never the only signal. A Due row also gets a light row tint (`due_row`) from the theme palette; Paid rows have no tint.  
 * "Bill" \= an `expense` paid from checking, a `loan`, or a `card`. `checking` and `income` rows have a blank, non-toggleable Status cell. Card charges show **On card** (not toggleable).  
 * Set **manually only** — click the status cell (or `Space`) to toggle.  
 * Toggling updates the Paid and Due totals instantly (section totals are amounts and don't change). Paid \+ Due always equals Expenses for that month (\$0 bills excluded).  
@@ -621,18 +628,31 @@ budget/
   paychecks.py     # Bi-weekly paychecks (§5.2b): pure row plan, one all-or-nothing write
   sheet_import.py  # budget spreadsheet import: pure .ods parse and plan, thin write
   importdata.py    # JSON import checks (pure), run on a private in-memory copy
-  ui/
-    main.py        # window, treeview, tabs
-    dialogs.py     # add/edit entity, notes, what-if, types, wizard
-    appearance.py  # fonts, theme palette
-    charts.py      # tk Canvas line charts
+  ui/              # PySide6 shell: windows only; all wording and rules come from logic.py / palette.py
+    logic.py       # pure: what each screen shows (row texts, stat cards, enabling rules, shortcuts)
+    palette.py     # pure: Light / Dark palettes, contrast checks, the style sheet
+    app.py         # QApplication (Fusion, high DPI), start-up messages, run_app
+    main.py        # main window: header, tabs, shortcuts, Settings actions
+    widgets.py     # theme object, dialog base (keys), cards, buttons, message boxes
+    month_page.py  # Month tab: month picker, stat cards, month table, inline editor
+    audit_panel.py # audit findings panel
+    proj_page.py   # Projections tab
+    settings_page.py # Settings tab
+    entity_dialog.py # Add / Edit dialog
+    dialogs.py     # start month, year, types, restore, past months, notes, deactivate, bi-weekly, type picker
+    whatif_dialog.py # What-if
+    wizard.py      # Import from GnuCash
+    charts.py      # QPainter line charts with hover read-out
+    icons/         # check and chevron SVGs used by the style sheet
 tests/
-manifest.scm       # Guix: python, python:tk, xorg-server-xvfb
+scripts/           # sample_data.py (made-up data), screenshots.py (renders every screen offscreen)
+manifest.scm       # Guix: python, python-pyside-6, xvfb-run
+start.scm          # Guix: pull the repo, guix shell -m manifest.scm, start the app
 ```
 
 # **9a. Tests**
 
-Each rule below gets at least one `unittest` case; GUI cases run under `xvfb-run`. Fixtures: a small `.gnucash` SQLite book; temp XDG dirs.
+Each rule below gets at least one `unittest` case; window cases run offscreen or under `xvfb-run`. Fixtures: a small `.gnucash` SQLite book; temp XDG dirs.
 
 **Entities and types**
 
@@ -740,18 +760,16 @@ Each rule below gets at least one `unittest` case; GUI cases run under `xvfb-run
 * Prefs: missing or malformed file → defaults (Light, 11 pt); a bad value in a valid file is clamped or defaulted for that key only; last viewed month `2026-13` or `3000-01` shows the first-run month dialog; text size 12.5 becomes 13 and 40.0 becomes 32; a horizon of 5 becomes the default 12 (not clamped), and a bad theme becomes Light; atomic write; round trip.  
 * XDG: `$XDG_*_HOME` overrides are honored.
 
-**GUI (real Tk display)**
+**Window (Qt, offscreen or `xvfb-run`)**
 
-* A+ then A− changes exactly one point; Reset returns to 11 pt after several changes; A− disabled at 8 pt and A+ at 32 pt; `Ctrl+Minus`, `Ctrl+Plus`, `Ctrl+Equal`, `Ctrl+0` and `Ctrl+T` work, including in an open dialog with focus off an entry; both themes switch live with state kept, including an open dialog; the `Light` · `Dark` radio buttons show the current theme, also after `Ctrl+T`; 4.5:1 contrast for every listed pair (§5.1a) in both palettes; 3:1 contrast of series1–series6 against bg in both palettes; chart lines cycle series colors per checking account, What-if solid and Baseline dashed in the same color; each line has one point per charted day of the horizon (end-of-day balance), and the \$0 line uses `border`; restart with a temp config dir restores size and theme.  
-* DPI: the app never calls `tk scaling` to set a value; with `tk scaling` set to 2.0 before start, padding grows with font metrics.  
-* Theme fallback: with `clam` missing, `default` is used, colors still follow the palette, and a warning is logged.  
+* A+ then A− changes exactly one point; Reset returns to 11 pt after several changes; A− disabled at 8 pt and A+ at 32 pt; `Ctrl+Minus`, `Ctrl+Plus`, `Ctrl+Equal`, `Ctrl+0` and `Ctrl+T` work, including in an open dialog with focus off an entry; both themes switch live with state kept, including an open dialog; the `Light` · `Dark` switch shows the current theme, also after `Ctrl+T`; 4.5:1 contrast for every listed pair (§5.1a) in both palettes; 3:1 contrast of series1–series6 against bg and surface in both palettes; chart lines cycle series colors per checking account, What-if solid and Baseline dashed in the same color; each line has one point per charted day of the horizon (end-of-day balance), and the \$0 line uses `border`; restart with a temp config dir restores size and theme.  
 * The audit panel collapses and expands, also with `Ctrl+Shift+A` (not while typing in an entry).  
 * Tooltips show on hover and on keyboard focus; each button with a shortcut shows it in its tooltip.  
 * The Settings tab scrolls at 32 pt.  
 * Projections show two stacked charts, each with its own y-axis.  
-* Treeview row height is recomputed when the text size changes.  
-* The Month and audit lists scroll with the mouse wheel (X11 Button-4/5) and the keyboard; both select one row at a time (`Ctrl`/`Shift`\-click never selects a second row).  
-* Every dialog fits on screen at 32 pt; a dialog whose content is taller than the screen (What-if with many rows, wizard lists, Restore list) scrolls its content area with the mouse wheel (Button-4/5) and the keyboard, and its buttons stay visible.  
+* Month table columns fit the text size.  
+* The Month and audit lists scroll with the mouse wheel and the keyboard; both select one row at a time (`Ctrl`/`Shift`\-click never selects a second row).  
+* Every dialog fits on screen at 32 pt; a dialog whose content is taller than the screen (What-if with many rows, wizard lists, Restore list) scrolls its content area with the mouse wheel and the keyboard, and its buttons stay visible.  
 * `Expand all` / `Collapse all` open/close every section; section open/closed state is restored after a restart.  
 * `Ctrl+1/2/3` switch tabs; `Alt+←`/`Alt+→` change the month.  
 * The Settings tab's "Keyboard shortcuts" list shows every shortcut of §5.1b.  
@@ -761,7 +779,7 @@ Each rule below gets at least one `unittest` case; GUI cases run under `xvfb-run
 
 * **Foundation:** full database schema (every table in §8, incl. `ignored`), migrations, backups, lock, logging, privacy, validation, entities and types CRUD, amount history, start/end months, undo framework, main window, keyboard basics and shortcuts list, appearance (named fonts, A−/A+, Light/Dark, prefs.json), JSON export/import, Restore backup, `manifest.scm`.  
 * **Month tab:** sections, totals, Paid/Due, \$0 rule, notes, forks, Reset to auto, Deactivate/Delete.  
-* **Projections:** simulation, Canvas charts, warnings, payoff, What-if, loan helpers.  
+* **Projections:** simulation, charts, warnings, payoff, What-if, loan helpers.  
 * **GnuCash:** reading, matching, detection, wizard.  
 * **Audit:** six finding types, Ignore / Unignore.
 
@@ -783,11 +801,11 @@ Each rule below gets at least one `unittest` case; GUI cases run under `xvfb-run
 * Entities have start/end months instead of an `active` flag.  
 * Amount edits apply from the selected month on; past months keep their amounts (one `amount_history` table, shared with card overrides).  
 * Frequency lives on the type; a type's kind/frequency lock once used.  
-* Month tab \= one Treeview, fixed sections, shared columns.  
+* Month tab \= one month table, fixed sections, shared columns, stat cards above it.  
 * Notes popup per row: "This month" (e.g. confirmation \#) \+ "Always"; ○/● glyph in the Notes column.  
-* Status shown as `✓ Paid` / `● Due` text with a Due row tint (Treeview can't color one cell).  
+* Status shown as a `✓ Paid` / `● Due` chip (text and color) with a Due row tint.  
 * Inline edits save at once; dialogs save on Save (What-if on Apply).  
-* Projections show checking and total debt as two separate charts, drawn on tk Canvas.  
+* Projections show checking and total debt as two separate charts, drawn with QPainter.  
 * Only expenses/income fork (never "split", which is GnuCash's word); asked only for a card-related pay from change, a day/month change, and a monthly ↔ yearly type change.  
 * What-if edits take effect at max(projection start, entity start month).  
 * Only linked entities are audited; the wizard and Add as entity always link. A broken book link gives one Link broken finding instead of the entity's other findings.  
@@ -795,7 +813,9 @@ Each rule below gets at least one `unittest` case; GUI cases run under `xvfb-run
 * Warnings group consecutive days (or months); every action has a keyboard path.  
 * Single currency; matching on book splits; the app runs without a book; one instance at a time.  
 * One transaction per action; files are owner-only; errors go to a log, never silently.  
-* Guix: `python` \+ `python:tk` via `manifest.scm`; tests with `unittest` and `xvfb-run`.  
+* UI toolkit: PySide6 (Qt 6), replacing tkinter (v4.0, Dec 2026); the calculation core is unchanged and Qt-free.  
+* Two themes only, Light and Dark (older saved theme names map to the nearer one).  
+* Guix: `python` \+ `python-pyside-6` via `manifest.scm`, started by `start.scm`; tests with `unittest`, offscreen or `xvfb-run`.  
 * Database carries a `schema_version`; migrations run on start, on import and on restore.  
 * Card `limit` is optional; when set it drives an over-limit projection warning.  
 * Loan Edit dialog shows an interest-only floor and a Payment to finish by helper.

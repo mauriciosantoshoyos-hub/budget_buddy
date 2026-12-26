@@ -5,7 +5,6 @@ from pathlib import Path
 
 from budgetbuddy.errors import ValidationError
 from budgetbuddy.loanhelp import helper_view
-from tests.test_gui import _has_display
 
 
 def _xdg(test):
@@ -117,43 +116,6 @@ class StartupDatabaseTests(unittest.TestCase):
         self.addCleanup(conn.close)
         self.assertEqual(told, ["Backups from a newer version were found and left unchanged."])
         self.assertEqual(backup_path(1).read_bytes(), before)
-
-
-@unittest.skipUnless(_has_display(), "no display")
-class SizeButtonTests(unittest.TestCase):
-    def test_buttons_disable_at_bounds(self):
-        import contextlib
-        import tkinter as tk
-
-        from budgetbuddy.db import InstanceLock, create_new_db
-        from budgetbuddy.prefs import default_prefs
-        from budgetbuddy.ui.main import MainWindow
-
-        _xdg(self)
-        conn = create_new_db()
-        lock = InstanceLock()
-        lock.acquire()
-        root = tk.Tk()
-        prefs = default_prefs()
-        prefs["last_viewed_month"] = "2026-01"
-        prefs["text_size"] = 32
-        win = MainWindow(root, conn, prefs, lock)
-        try:
-            self.assertEqual(win.appearance.text_size, 32)  # tkui's own ceiling is lower
-            self.assertTrue(win.size_btns.larger.instate(["disabled"]))
-            self.assertFalse(win.size_btns.smaller.instate(["disabled"]))
-            win.size_btns.smaller.invoke()  # the button path, not the shortcut
-            self.assertEqual(win.appearance.text_size, 31)
-            self.assertFalse(win.size_btns.larger.instate(["disabled"]))
-            for _ in range(30):
-                win._bump_text(-1)
-            self.assertTrue(win.size_btns.smaller.instate(["disabled"]))
-            self.assertFalse(win.size_btns.larger.instate(["disabled"]))
-        finally:
-            with contextlib.suppress(tk.TclError):
-                win.close()
-            with contextlib.suppress(tk.TclError):
-                root.destroy()
 
 
 if __name__ == "__main__":

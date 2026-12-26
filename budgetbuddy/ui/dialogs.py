@@ -1,660 +1,491 @@
-"""Modal dialogs: first-run month, types, restore, JSON, errors, tooltips."""
+"""Small modal dialogs: start month, year, types, restore, past months, notes,
+deactivate, bi-weekly paychecks and the Add type picker (§5).
+
+Each dialog is a :class:`~budgetbuddy.ui.widgets.Dialog`; the ``ask_*`` /
+``*_dialog`` functions open one, wait for it and return the answer.
+"""
 
 from __future__ import annotations
 
-import tkinter as tk
-from collections.abc import Callable
-from datetime import UTC, datetime
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from datetime import UTC, date, datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
-from typing import Any, Literal
+from typing import Any
 
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QButtonGroup,
+    QComboBox,
+    QFormLayout,
+    QHeaderView,
+    QLineEdit,
+    QPlainTextEdit,
+    QRadioButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QWidget,
+)
+
+from budgetbuddy import paychecks
 from budgetbuddy.errors import BudgetError, ValidationError
-from budgetbuddy.model import KINDS, Store
+from budgetbuddy.model import KINDS, Entity, Store
+from budgetbuddy.money import parse_money
 from budgetbuddy.months import YEAR_MAX, YEAR_MIN, parse_month
+from budgetbuddy.ui.logic import KIND_LABELS, month_title, parse_year, plain_money
+from budgetbuddy.ui.widgets import Dialog, Prompts, button, label, muted
 from budgetbuddy.undo import capture, restore
-from tkui import TooltipManager, scrollable
 
 
-def bind_dialog_keys(win: tk.Toplevel, on_save: Callable[[], None], on_cancel: Callable[[], None]) -> None:
-    """§5.1b dialog keys: Escape cancels, Ctrl+Enter saves, Enter moves on.
-
-    ``Enter`` activates a focused button and, in an Entry / Combobox /
-    Spinbox, moves to the next field. In a Text widget it inserts a newline.
-    """
-    def save_key(_event=None) -> str:
-        on_save()
-        return "break"
-
-    win.bind("<Escape>", lambda e: (on_cancel(), "break")[1])
-    win.bind("<Control-Return>", save_key)
-    win.bind("<Control-KP_Enter>", save_key)
-    # A Text's own Return binding runs before the dialog's and would add a
-    # newline first, so Text widgets get Ctrl+Enter on themselves.
-    for text in _descendants(win, "Text"):
-        text.bind("<Control-Return>", save_key)
-        text.bind("<Control-KP_Enter>", save_key)
-
-    def on_enter(event):
-        w = event.widget
-        cls = w.winfo_class() if hasattr(w, "winfo_class") else ""
-        if cls == "Text":
-            return None
-        if cls in ("TButton", "Button", "TCheckbutton", "TRadiobutton"):
-            try:
-                w.invoke()
-            except tk.TclError:
-                pass
-            return "break"
-        if cls in ("TEntry", "Entry", "TCombobox", "TSpinbox", "Spinbox"):
-            nxt = w.tk_focusNext()
-            if nxt is not None:
-                nxt.focus_set()
-            return "break"
-        return None
-
-    win.bind("<Return>", on_enter)
-    win.bind("<KP_Enter>", on_enter)
+def _error() -> Any:
+    lbl = label("", "error", wrap=True)
+    return lbl
 
 
-def _descendants(widget: tk.Misc, cls: str) -> list[tk.Misc]:
-    """Every widget of Tk class ``cls`` inside ``widget`` (any depth)."""
-    found: list[tk.Misc] = []
-    for child in widget.winfo_children():
-        if child.winfo_class() == cls:
-            found.append(child)
-        found.extend(_descendants(child, cls))
-    return found
+class MonthDialog(Dialog):
+    """Ask which month to start on (first run, Change start month…) (§5.1)."""
 
+    def __init__(self, parent: QWidget | None, initial: str | None) -> None:
+        super().__init__(parent, "Start month", scroll=False)
+        self.month: str | None = None
+        self.body.addWidget(label("Which month should BudgetBuddy start on?", "heading"))
+        self.body.addWidget(muted("Type it as YYYY-MM. BudgetBuddy never reads today's date, so pick any month."))
+        self.entry = QLineEdit(initial or "")
+        self.entry.setPlaceholderText("YYYY-MM")
+        self.entry.setToolTip("Start month as YYYY-MM.")
+        self.body.addWidget(self.entry)
+        self.err = _error()
+        self.body.addWidget(self.err)
+        self.set_buttons("Save", self.save, primary_tip="Save the start month (Ctrl+Enter).")
+        self.fit(440)
+        self.entry.setFocus()
 
-def wheel_scroll(widget: tk.Misc, target) -> None:
-    """Scroll ``target`` (has yview_scroll) with the wheel while over ``widget``."""
-
-    def on_wheel(event):
-        if event.num == 4 or getattr(event, "delta", 0) > 0:
-            target.yview_scroll(-3, "units")
-        elif event.num == 5 or getattr(event, "delta", 0) < 0:
-            target.yview_scroll(3, "units")
-        return "break"
-
-    def grab(_e=None):
-        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            widget.bind_all(seq, on_wheel)
-
-    def release(_e=None):
-        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            try:
-                widget.unbind_all(seq)
-            except tk.TclError:
-                pass
-
-    widget.bind("<Enter>", grab, add="+")
-    widget.bind("<Leave>", release, add="+")
-    widget.bind("<Destroy>", release, add="+")
-
-
-def dialog_shell(win: tk.Toplevel, appearance=None, *, padding: int = 14) -> tuple[ttk.Frame, ttk.Frame]:
-    """Scrolling content area + fixed button row (§5.1a "Dialogs fit on screen").
-
-    Returns ``(body, buttons)``. The body sits in a canvas with persistent
-    vertical and horizontal scrollbars; the button row stays visible below.
-    """
-    win.columnconfigure(0, weight=1)
-    win.rowconfigure(0, weight=1)
-    area = ttk.Frame(win)
-    area.grid(row=0, column=0, sticky="nsew")
-    area.columnconfigure(0, weight=1)
-    area.rowconfigure(0, weight=1)
-    canvas = tk.Canvas(area, highlightthickness=0, borderwidth=0)
-    ysb = tk.Scrollbar(area, orient=tk.VERTICAL, command=canvas.yview, width=16)
-    xsb = tk.Scrollbar(area, orient=tk.HORIZONTAL, command=canvas.xview, width=16)
-    canvas.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
-    canvas.grid(row=0, column=0, sticky="nsew")
-    ysb.grid(row=0, column=1, sticky="ns")
-    xsb.grid(row=1, column=0, sticky="ew")
-    ttk.Frame(area, width=16, height=16).grid(row=1, column=1)
-    body = ttk.Frame(canvas, padding=padding)
-    item = canvas.create_window((0, 0), window=body, anchor="nw")
-
-    def sync(_e=None) -> None:
-        if not canvas.winfo_exists():
-            return
-        width = max(canvas.winfo_width(), body.winfo_reqwidth())
-        canvas.itemconfigure(item, width=width)
-        canvas.configure(scrollregion=(0, 0, width, body.winfo_reqheight()))
-
-    body.bind("<Configure>", sync, add="+")
-    canvas.bind("<Configure>", sync, add="+")
-    wheel_scroll(canvas, canvas)
-
-    if appearance is not None:
-        def paint(_colors=None) -> None:
-            canvas.configure(bg=appearance.palette()["bg"])
-
-        canvas._tkui_repaint = paint  # type: ignore[attr-defined]
-        paint()
-
-    def keep_visible(event) -> None:
-        # Keyboard focus moving to a field off-screen scrolls it into view.
-        w = event.widget
+    def save(self) -> None:
+        """Check the month and close with it."""
         try:
-            if not str(w).startswith(str(body)):
-                return
-            top = w.winfo_rooty() - body.winfo_rooty()
-            bottom = top + w.winfo_height()
-            total = max(body.winfo_reqheight(), 1)
-            view0, view1 = canvas.yview()
-            if top < view0 * total:
-                canvas.yview_moveto(top / total)
-            elif bottom > view1 * total:
-                canvas.yview_moveto(max(0.0, (bottom - (view1 - view0) * total) / total))
-        except (tk.TclError, AttributeError):
-            pass
-
-    win.bind("<FocusIn>", keep_visible, add="+")
-    ttk.Separator(win).grid(row=1, column=0, sticky="ew")
-    buttons = ttk.Frame(win, padding=(padding, 10))
-    buttons.grid(row=2, column=0, sticky="ew")
-    return body, buttons
-
-
-def fit_dialog(win: tk.Toplevel, body: ttk.Frame, *, min_width: int = 360) -> None:
-    """Size a :func:`dialog_shell` dialog to its content, capped to the screen."""
-    win.update_idletasks()
-    sw = max(int(win.winfo_screenwidth() or 800), 320)
-    sh = max(int(win.winfo_screenheight() or 600), 240)
-    extra_h = win.winfo_reqheight() - body.master.winfo_reqheight()  # buttons etc.
-    w = max(min_width, body.winfo_reqwidth() + 24)
-    h = body.winfo_reqheight() + max(extra_h, 60) + 24
-    w = min(w, sw - 40)
-    h = min(h, sh - 80)
-    win.maxsize(sw - 20, sh - 40)
-    win.minsize(min(320, w), min(200, h))
-    win.geometry(f"{w}x{h}")
-
-
-def bound_toplevel(win: tk.Toplevel, width: int | None = None, height: int | None = None) -> None:
-    win.update_idletasks()
-    sw = max(int(win.winfo_screenwidth() or 800), 320)
-    sh = max(int(win.winfo_screenheight() or 600), 240)
-    req_w = max(int(win.winfo_reqwidth() or 1), 1)
-    req_h = max(int(win.winfo_reqheight() or 1), 1)
-    w = width if width is not None else req_w
-    h = height if height is not None else req_h
-    w = max(280, min(w, sw - 40))
-    h = max(160, min(h, sh - 80))
-    win.maxsize(sw - 40, sh - 80)
-    win.geometry(f"{w}x{h}")
-
-
-def table_with_scroll(parent: tk.Misc, **kwargs) -> tuple[ttk.Frame, ttk.Treeview]:
-    holder = ttk.Frame(parent)
-    tree = ttk.Treeview(holder, **kwargs)
-    ysb = tk.Scrollbar(holder, orient=tk.VERTICAL, command=tree.yview, width=16)
-    xsb = tk.Scrollbar(holder, orient=tk.HORIZONTAL, command=tree.xview, width=16)
-    tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
-    holder.columnconfigure(0, weight=1)
-    holder.rowconfigure(0, weight=1)
-    tree.grid(row=0, column=0, sticky="nsew")
-    ysb.grid(row=0, column=1, sticky="ns")
-    xsb.grid(row=1, column=0, sticky="ew")
-    ttk.Frame(holder, width=16, height=16).grid(row=1, column=1)
-    return holder, tree
-
-
-def text_with_scroll(
-    parent: tk.Misc,
-    *,
-    height: int = 6,
-    width: int = 48,
-    wrap: Literal["none", "char", "word"] = "none",
-    **kwargs,
-) -> tuple[ttk.Frame, tk.Text]:
-    holder = ttk.Frame(parent)
-    widget = tk.Text(holder, height=height, width=width, wrap=wrap, undo=True, **kwargs)
-    ysb = tk.Scrollbar(holder, orient=tk.VERTICAL, command=widget.yview, width=16)
-    xsb = tk.Scrollbar(holder, orient=tk.HORIZONTAL, command=widget.xview, width=16)
-    widget.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
-    holder.columnconfigure(0, weight=1)
-    holder.rowconfigure(0, weight=1)
-    widget.grid(row=0, column=0, sticky="nsew")
-    ysb.grid(row=0, column=1, sticky="ns")
-    xsb.grid(row=1, column=0, sticky="ew")
-    ttk.Frame(holder, width=16, height=16).grid(row=1, column=1)
-    return holder, widget
-
-
-def attach_dialog_tips(win: tk.Misc, pairs: list[tuple[tk.Misc, str]]) -> TooltipManager:
-    tips = TooltipManager(win)
-    for widget, text in pairs:
-        tips.attach(widget, text)
-    return tips
-
-
-def begin_modal(win: tk.Toplevel, parent: tk.Misc | None = None) -> None:
-    if parent is not None:
-        try:
-            win.transient(parent)  # type: ignore[arg-type]
-        except tk.TclError:
-            pass
-    win.update_idletasks()
-    try:
-        if str(win.state()) == "withdrawn":
-            win.deiconify()
-    except tk.TclError:
-        pass
-    try:
-        if not win.winfo_viewable():
-            win.wait_visibility()
-    except tk.TclError:
-        try:
-            win.update()
-        except tk.TclError:
-            pass
-
-    def _grab() -> None:
-        try:
-            if win.winfo_exists() and win.winfo_viewable():
-                win.grab_set()
-        except tk.TclError:
-            pass
-
-    try:
-        if win.winfo_viewable():
-            win.grab_set()
-        else:
-            win.after_idle(_grab)
-    except tk.TclError:
-        win.after_idle(_grab)
-    try:
-        win.lift()
-        win.focus_force()
-    except tk.TclError:
-        pass
-
-
-def _grab_holder(widget: tk.Misc) -> tk.Misc | None:
-    try:
-        return widget.grab_current()
-    except (tk.TclError, KeyError):
-        return None
-
-
-def wait_modal(parent: tk.Misc, win: tk.Toplevel) -> None:
-    """Show ``win`` modal over ``parent`` and wait until it closes.
-
-    ``parent`` is the window it came from. Afterwards focus goes back where
-    it was, and a dialog that held the grab (``win`` opened from another
-    dialog) gets it back, since Tk doesn't restore it by itself.
-    """
-    invoker = parent.focus_get()
-    previous = _grab_holder(parent)
-    begin_modal(win, parent)
-    parent.wait_window(win)
-    try:
-        if previous is not None and previous.winfo_exists():
-            previous.grab_set()
-    except tk.TclError:
-        pass
-    try:
-        if invoker is not None and invoker.winfo_exists():
-            invoker.focus_set()
-    except tk.TclError:
-        pass
-
-
-def first_run_month(parent: tk.Tk, appearance, initial: str | None = None) -> str | None:
-    result: dict[str, str | None] = {"month": None}
-    win = tk.Toplevel(parent)
-    win.title("Start month")
-    appearance.style_widget(win)
-    win.transient(parent)
-    frm = ttk.Frame(win, padding=16)
-    frm.pack(fill="both", expand=True)
-    ttk.Label(frm, text="Which month should BudgetBuddy start on?").pack(anchor="w")
-    ttk.Label(frm, text="YYYY-MM", style="Muted.TLabel").pack(anchor="w", pady=(0, 6))
-    var = tk.StringVar(value=initial or "")
-    entry = ttk.Entry(frm, textvariable=var)
-    entry.pack(fill="x")
-    entry.focus_set()
-    err = ttk.Label(frm, text="", style="Muted.TLabel")
-    err.pack(anchor="w", pady=6)
-
-    def save() -> None:
-        try:
-            result["month"] = parse_month(var.get().strip())
-            win.destroy()
+            self.month = parse_month(self.entry.text().strip())
         except ValidationError as exc:
-            err.configure(text=str(exc))
-
-    def cancel() -> None:
-        result["month"] = None
-        win.destroy()
-
-    btns = ttk.Frame(frm)
-    btns.pack(fill="x", pady=(8, 0))
-    btn_cancel = ttk.Button(btns, text="Cancel", command=cancel)
-    btn_save = ttk.Button(btns, text="Save", command=save)
-    btn_cancel.pack(side="right")
-    btn_save.pack(side="right", padx=8)
-    attach_dialog_tips(
-        win,
-        [
-            (entry, "Start month as YYYY-MM."),
-            (btn_save, "Save start month (Ctrl+Enter)."),
-            (btn_cancel, "Cancel (Escape)."),
-        ],
-    )
-    bind_dialog_keys(win, save, cancel)
-    bound_toplevel(win, 420, 220)
-    wait_modal(parent, win)
-    return result["month"]
-
-
-def types_dialog(parent: tk.Misc, store: Store, appearance, on_saved: Callable[[], None] | None = None) -> bool:
-    """The Types dialog (§4.0): add, rename or remove types, then Save or Cancel.
-
-    ``store`` holds the types; ``on_saved`` redraws the screen after each
-    change and after a Cancel. Add / Rename / Remove show at once; Cancel or
-    Escape puts every table back as it was when the dialog opened (§5.2).
-    Returns True when the dialog was closed with Save.
-    """
-    opened = capture(store.conn)
-    result = {"saved": False}
-    win = tk.Toplevel(parent)
-    win.title("Types")
-    appearance.style_widget(win)
-    win.transient(parent)
-    body = ttk.Frame(win, padding=12)
-    body.pack(fill="both", expand=True)
-    holder, tree = table_with_scroll(
-        body, columns=("name", "kind", "frequency"), show="headings", selectmode="browse", height=10
-    )
-    tree.heading("name", text="Name")
-    tree.heading("kind", text="Kind")
-    tree.heading("frequency", text="Frequency")
-    holder.pack(fill="both", expand=True)
-
-    def refresh() -> None:
-        tree.delete(*tree.get_children())
-        for t in store.types():
-            tree.insert("", "end", iid=str(t.id), values=(t.name, t.kind, t.frequency or "—"))
-
-    form = ttk.Frame(body)
-    form.pack(fill="x", pady=8)
-    name_var = tk.StringVar()
-    kind_var = tk.StringVar(value="expense")
-    freq_var = tk.StringVar(value="monthly")
-    ttk.Label(form, text="Name").grid(row=0, column=0, sticky="w")
-    ttk.Entry(form, textvariable=name_var).grid(row=0, column=1, sticky="ew", padx=6)
-    ttk.Label(form, text="Kind").grid(row=1, column=0, sticky="w")
-    ttk.Combobox(form, textvariable=kind_var, values=list(KINDS), state="readonly").grid(row=1, column=1, sticky="ew", padx=6)
-    ttk.Label(form, text="Frequency").grid(row=2, column=0, sticky="w")
-    ttk.Combobox(form, textvariable=freq_var, values=("monthly", "yearly", ""), state="readonly").grid(row=2, column=1, sticky="ew", padx=6)
-    form.columnconfigure(1, weight=1)
-    err = ttk.Label(body, text="")
-    err.pack(anchor="w")
-
-    def selected_id() -> int | None:
-        sel = tree.selection()
-        return int(sel[0]) if sel else None
-
-    def add() -> None:
-        try:
-            freq = freq_var.get().strip() or None
-            if kind_var.get() not in ("expense", "income"):
-                freq = None
-            store.add_type(name_var.get(), kind_var.get(), freq)
-            refresh()
-            err.configure(text="")
-            if on_saved:
-                on_saved()
-        except (ValidationError, BudgetError) as exc:
-            err.configure(text=str(exc))
-
-    def rename() -> None:
-        tid = selected_id()
-        if tid is None:
+            self.err.setText(str(exc))
             return
-        try:
-            store.update_type(tid, name=name_var.get())
-            refresh()
-            err.configure(text="")
-            if on_saved:
-                on_saved()
-        except (ValidationError, BudgetError) as exc:
-            err.configure(text=str(exc))
-
-    def remove() -> None:
-        tid = selected_id()
-        if tid is None:
-            return
-        try:
-            store.delete_type(tid)
-            refresh()
-            err.configure(text="")
-            if on_saved:
-                on_saved()
-        except (ValidationError, BudgetError) as exc:
-            err.configure(text=str(exc))
-
-    btns = ttk.Frame(body)
-    btns.pack(fill="x")
-    btn_add = ttk.Button(btns, text="Add", command=add)
-    btn_rename = ttk.Button(btns, text="Rename", command=rename)
-    btn_remove = ttk.Button(btns, text="Remove", command=remove)
-    def save() -> None:
-        result["saved"] = True
-        win.destroy()
-
-    def cancel() -> None:
-        if capture(store.conn) != opened:
-            restore(store.conn, opened)
-            if on_saved:
-                on_saved()
-        win.destroy()
-
-    btn_cancel = ttk.Button(btns, text="Cancel", command=cancel)
-    btn_save = ttk.Button(btns, text="Save", command=save)
-    btn_add.pack(side="left")
-    btn_rename.pack(side="left", padx=6)
-    btn_remove.pack(side="left")
-    btn_cancel.pack(side="right")
-    btn_save.pack(side="right", padx=8)
-    attach_dialog_tips(
-        win,
-        [
-            (btn_add, "Add a type from the form."),
-            (btn_rename, "Rename the selected type."),
-            (btn_remove, "Remove the selected type if unused."),
-            (btn_save, "Keep the changes (Ctrl+Enter)."),
-            (btn_cancel, "Discard every change made in this dialog (Escape)."),
-        ],
-    )
-    bind_dialog_keys(win, save, cancel)
-    win.protocol("WM_DELETE_WINDOW", cancel)
-    refresh()
-    bound_toplevel(win, 640, 480)
-    wait_modal(parent, win)
-    return result["saved"]
+        self.accept()
 
 
-def ask_year(parent: tk.Misc, appearance, path: str | Path) -> int | None:
-    """Ask which year a budget spreadsheet is for (its file name has none).
+def ask_month(parent: QWidget | None, initial: str | None = None) -> str | None:
+    """Return the chosen start month, or None when cancelled."""
+    dlg = MonthDialog(parent, initial)
+    return dlg.month if dlg.exec() else None
 
-    ``path`` is the chosen file, named in the question. The field starts
-    empty: the app never guesses from the clock (§1.1). Returns the year
-    (1900–2999), or None when cancelled.
-    """
-    result: dict[str, int | None] = {"year": None}
-    win = tk.Toplevel(parent)
-    win.title("Spreadsheet year")
-    appearance.style_widget(win)
-    win.transient(parent)  # type: ignore[arg-type]
-    frm = ttk.Frame(win, padding=16)
-    frm.pack(fill="both", expand=True)
-    ttk.Label(
-        frm, text=f"Which year is {Path(path).name} for?", wraplength=380, justify="left"
-    ).pack(anchor="w")
-    ttk.Label(frm, text="YYYY (its file name has no year)", style="Muted.TLabel").pack(anchor="w", pady=(0, 6))
-    var = tk.StringVar(value="")
-    entry = ttk.Entry(frm, textvariable=var, width=8)
-    entry.pack(anchor="w")
-    entry.focus_set()
-    err = ttk.Label(frm, text="", style="Danger.TLabel")
-    err.pack(anchor="w", pady=6)
 
-    def save() -> None:
-        year = parse_year(var.get())
+class YearDialog(Dialog):
+    """Ask which year a budget spreadsheet is for; the field starts empty (§1.1)."""
+
+    def __init__(self, parent: QWidget | None, path: str | Path) -> None:
+        super().__init__(parent, "Spreadsheet year", scroll=False)
+        self.year: int | None = None
+        self.body.addWidget(label(f"Which year is {Path(path).name} for?", "heading", wrap=True))
+        self.body.addWidget(muted("YYYY (its file name has no year)"))
+        self.entry = QLineEdit()
+        self.entry.setPlaceholderText("YYYY")
+        self.entry.setToolTip("Year of the month sheets, e.g. 2026.")
+        self.body.addWidget(self.entry)
+        self.err = _error()
+        self.body.addWidget(self.err)
+        self.set_buttons("Import", self.save, primary_tip="Read the spreadsheet for this year (Ctrl+Enter).")
+        self.fit(440)
+        self.entry.setFocus()
+
+    def save(self) -> None:
+        """Check the year and close with it."""
+        year = parse_year(self.entry.text())
         if year is None:
-            err.configure(text=f"Year must be {YEAR_MIN}–{YEAR_MAX}.")
+            self.err.setText(f"Year must be {YEAR_MIN}–{YEAR_MAX}.")
             return
-        result["year"] = year
-        win.destroy()
-
-    btns = ttk.Frame(frm)
-    btns.pack(fill="x", pady=(8, 0))
-    btn_cancel = ttk.Button(btns, text="Cancel", command=win.destroy)
-    btn_save = ttk.Button(btns, text="Import", command=save)
-    btn_cancel.pack(side="right")
-    btn_save.pack(side="right", padx=8)
-    attach_dialog_tips(
-        win,
-        [
-            (entry, "Year of the month sheets, e.g. 2026."),
-            (btn_save, "Read the spreadsheet for this year (Ctrl+Enter)."),
-            (btn_cancel, "Cancel (Escape)."),
-        ],
-    )
-    bind_dialog_keys(win, save, win.destroy)
-    bound_toplevel(win, 420, 220)
-    wait_modal(parent, win)
-    return result["year"]
+        self.year = year
+        self.accept()
 
 
-def parse_year(text: str) -> int | None:
-    """A typed year as a number, or None unless it is 1900–2999 (§4.0d)."""
-    raw = text.strip()
-    if len(raw) != 4 or not raw.isdigit():
-        return None
-    year = int(raw)
-    return year if YEAR_MIN <= year <= YEAR_MAX else None
+def ask_year(parent: QWidget | None, path: str | Path) -> int | None:
+    """Return the spreadsheet's year (1900–2999), or None when cancelled."""
+    dlg = YearDialog(parent, path)
+    return dlg.year if dlg.exec() else None
 
 
-def restore_backup_dialog(parent: tk.Misc, backups: list[dict[str, Any]], appearance) -> int | None:
-    result: dict[str, int | None] = {"n": None}
-    win = tk.Toplevel(parent)
-    win.title("Restore backup")
-    appearance.style_widget(win)
-    win.transient(parent)
-    frm = ttk.Frame(win, padding=12)
-    frm.pack(fill="both", expand=True)
-    ttk.Label(frm, text="Restoring replaces the database. This cannot be undone.").pack(anchor="w")
-    outer, inner = scrollable(frm, bg_key="bg")
-    outer.pack(fill="both", expand=True, pady=8)
-    choice = tk.IntVar(value=0)
-    for item in backups:
-        n = item["n"]
-        when = datetime.fromtimestamp(item["mtime"], tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
-        label = f"Backup {n} — {when} — {item['entity_count']} entities"
-        if not item["usable"]:
-            label += f" ({item['reason']})"
-        rb = ttk.Radiobutton(inner, text=label, variable=choice, value=n)
-        rb.pack(anchor="w", pady=2)
-        if not item["usable"]:
-            rb.state(["disabled"])
-    if backups and any(b["usable"] for b in backups):
-        choice.set(next(b["n"] for b in backups if b["usable"]))
+class TypesDialog(Dialog):
+    """Add, rename or remove types (§4.0); Cancel puts everything back."""
 
-    def save() -> None:
-        n = choice.get()
+    def __init__(self, parent: QWidget | None, store: Store, on_change: Callable[[], None]) -> None:
+        super().__init__(parent, "Types", scroll=False)
+        self.store = store
+        self.on_change = on_change
+        self.opened = capture(store.conn)
+        self.body.addWidget(label("Types", "heading"))
+        self.body.addWidget(muted("Kinds are fixed; a type is your label on a kind. Expense and income types "
+                                  "carry the frequency."))
+        self.tree = QTreeWidget()
+        self.tree.setRootIsDecorated(False)
+        self.tree.setHeaderLabels(["Name", "Kind", "Frequency"])
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree.setMinimumHeight(240)
+        self.tree.currentItemChanged.connect(lambda *_: self._picked())
+        self.body.addWidget(self.tree, 1)
+        form = QFormLayout()
+        self.name = QLineEdit()
+        self.kind = QComboBox()
+        self.kind.addItems(list(KINDS))
+        self.kind.setCurrentText("expense")
+        self.freq = QComboBox()
+        self.freq.addItems(["monthly", "yearly", ""])
+        form.addRow("Name", self.name)
+        form.addRow("Kind", self.kind)
+        form.addRow("Frequency", self.freq)
+        self.body.addLayout(form)
+        self.err = _error()
+        self.body.addWidget(self.err)
+        extra = [
+            button("Add", "Add a type from the form.", self.add),
+            button("Rename", "Rename the selected type.", self.rename),
+            button("Remove", "Remove the selected type if unused.", self.remove),
+        ]
+        self.set_buttons("Save", self.accept, primary_tip="Keep the changes (Ctrl+Enter).", extra=extra)
+        self.cancel_button.setToolTip("Discard every change made in this dialog (Escape).")
+        self.fill()
+        self.resize(640, 520)
+
+    def fill(self) -> None:
+        """List the types."""
+        self.tree.clear()
+        for t in self.store.types():
+            item = QTreeWidgetItem([t.name, t.kind, t.frequency or "—"])
+            item.setData(0, Qt.ItemDataRole.UserRole, t.id)
+            self.tree.addTopLevelItem(item)
+
+    def _picked(self) -> None:
+        item = self.tree.currentItem()
+        if item is not None:
+            self.name.setText(item.text(0))
+
+    def _selected_id(self) -> int | None:
+        item = self.tree.currentItem()
+        return None if item is None else int(item.data(0, Qt.ItemDataRole.UserRole))
+
+    def _run(self, action: Callable[[], object]) -> None:
+        try:
+            action()
+        except (ValidationError, BudgetError) as exc:
+            self.err.setText(str(exc))
+            return
+        self.err.setText("")
+        self.fill()
+        self.on_change()
+
+    def add(self) -> None:
+        """Add a type from the form."""
+        kind = self.kind.currentText()
+        freq = (self.freq.currentText().strip() or None) if kind in ("expense", "income") else None
+        self._run(lambda: self.store.add_type(self.name.text(), kind, freq))
+
+    def rename(self) -> None:
+        """Rename the selected type."""
+        tid = self._selected_id()
+        if tid is not None:
+            self._run(lambda: self.store.update_type(tid, name=self.name.text()))
+
+    def remove(self) -> None:
+        """Remove the selected type (refused while it's in use)."""
+        tid = self._selected_id()
+        if tid is not None:
+            self._run(lambda: self.store.delete_type(tid))
+
+    def reject(self) -> None:
+        """Cancel: put every table back as it was when the dialog opened (§5.2)."""
+        if capture(self.store.conn) != self.opened:
+            restore(self.store.conn, self.opened)
+            self.on_change()
+        super().reject()
+
+
+def types_dialog(parent: QWidget | None, store: Store, on_change: Callable[[], None]) -> bool:
+    """Open the Types dialog; True when closed with Save."""
+    return bool(TypesDialog(parent, store, on_change).exec())
+
+
+class RestoreDialog(Dialog):
+    """Pick a backup to restore (§5.1 Restore backup…)."""
+
+    def __init__(self, parent: QWidget | None, backups: Sequence[dict[str, Any]], prompts: Prompts) -> None:
+        super().__init__(parent, "Restore backup")
+        self.prompts = prompts
+        self.chosen: int | None = None
+        self.body.addWidget(label("Restore a backup", "heading"))
+        self.body.addWidget(muted("Restoring replaces the database. This cannot be undone."))
+        self.group = QButtonGroup(self)
+        first_usable: QRadioButton | None = None
+        for item in backups:
+            when = datetime.fromtimestamp(item["mtime"], tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
+            text = f"Backup {item['n']} — {when} — {item['entity_count']} entities"
+            if not item["usable"]:
+                text += f" ({item['reason']})"
+            radio = QRadioButton(text)
+            radio.setEnabled(bool(item["usable"]))
+            self.group.addButton(radio, int(item["n"]))
+            self.body.addWidget(radio)
+            if item["usable"] and first_usable is None:
+                first_usable = radio
+        if first_usable is not None:
+            first_usable.setChecked(True)
+        self.body.addStretch(1)
+        self.set_buttons("Restore", self.save,
+                         primary_tip="Replace the database with the selected backup (Ctrl+Enter).")
+        self.fit(560)
+
+    def save(self) -> None:
+        """Confirm and close with the chosen backup number."""
+        n = self.group.checkedId()
         if n <= 0:
             return
-        if not messagebox.askokcancel(
-            "Restore backup",
-            "Restoring replaces the database. This cannot be undone. A backup of the current database is made first when it passes an integrity check.",
-            parent=win,
+        if not self.prompts.ask(
+            "Restoring replaces the database. This cannot be undone. A backup of the current database "
+            "is made first when it passes an integrity check.", "Restore backup", ok="Restore", danger=True,
         ):
             return
-        result["n"] = n
-        win.destroy()
-
-    def cancel() -> None:
-        win.destroy()
-
-    btns = ttk.Frame(frm)
-    btns.pack(fill="x", pady=8)
-    btn_cancel = ttk.Button(btns, text="Cancel", command=cancel)
-    btn_restore = ttk.Button(btns, text="Restore", command=save)
-    btn_cancel.pack(side="right")
-    btn_restore.pack(side="right", padx=8)
-    attach_dialog_tips(
-        win,
-        [
-            (btn_restore, "Replace the database with the selected backup (Ctrl+Enter)."),
-            (btn_cancel, "Cancel (Escape)."),
-        ],
-    )
-    bind_dialog_keys(win, save, cancel)
-    bound_toplevel(win, 560, 420)
-    wait_modal(parent, win)
-    return result["n"]
+        self.chosen = n
+        self.accept()
 
 
-def pick_export_path(parent: tk.Misc) -> Path | None:
-    messagebox.showinfo(
-        "Export",
-        "The export file includes notes.",
-        parent=parent,
-    )
-    path = filedialog.asksaveasfilename(
-        parent=parent,
-        title="Export JSON",
-        defaultextension=".json",
-        filetypes=[("JSON", "*.json"), ("All files", "*.*")],
-    )
-    return Path(path) if path else None
+def restore_backup_dialog(parent: QWidget | None, backups: Sequence[dict[str, Any]], prompts: Prompts) -> int | None:
+    """Return the backup number to restore, or None."""
+    dlg = RestoreDialog(parent, backups, prompts)
+    return dlg.chosen if dlg.exec() else None
 
 
-def pick_import_path(parent: tk.Misc) -> Path | None:
-    path = filedialog.askopenfilename(
-        parent=parent,
-        title="Import JSON",
-        filetypes=[("JSON", "*.json"), ("All files", "*.*")],
-    )
-    return Path(path) if path else None
+class ForkDialog(Dialog):
+    """The past-months question (§4.0c): Everywhere / From <month> on."""
+
+    def __init__(self, parent: QWidget | None, month: str) -> None:
+        super().__init__(parent, "Past months", scroll=False)
+        self.choice: str | None = None
+        self.body.addWidget(label("This change affects earlier months", "heading"))
+        self.body.addWidget(muted(
+            f"Apply it everywhere (every month, past ones included), or only from {month} on "
+            "(earlier months keep the old setup)?"))
+        everywhere = button("Everywhere", "Apply this change to every month, past ones included.",
+                            lambda: self._choose("everywhere"))
+        self.set_buttons(f"From {month} on", lambda: self._choose("from"), extra=[everywhere],
+                         primary_tip=f"Keep earlier months as they were; apply from {month} on (Ctrl+Enter).")
+        self.cancel_button.setToolTip("Don't save the change (Escape).")
+        self.fit(480)
+        self.primary_button.setFocus()
+
+    def _choose(self, value: str) -> None:
+        self.choice = value
+        self.accept()
 
 
-def confirm_import(parent: tk.Misc, *, rotated: bool) -> bool:
-    extra = (
-        "A backup of the current database is made first."
-        if rotated
-        else "The current database failed an integrity check, so it will not be backed up."
-    )
-    return messagebox.askokcancel(
-        "Import JSON",
-        f"Import replaces everything. This cannot be undone. {extra}",
-        parent=parent,
-    )
+def ask_fork(parent: QWidget | None, month: str) -> str | None:
+    """Return "everywhere", "from" or None (cancelled)."""
+    dlg = ForkDialog(parent, month)
+    return dlg.choice if dlg.exec() else None
 
 
-SHORTCUTS = [
-    ("Ctrl+1 / 2 / 3", "Month / Projections / Settings tabs"),
-    ("Ctrl+Z", "Undo"),
-    ("Ctrl+Minus / Plus / 0", "Smaller / larger / reset text"),
-    ("Ctrl+T", "Toggle House Light / House Dark"),
-    ("Ctrl+N", "Add entity (Month tab)"),
-    ("Alt+Left / Alt+Right", "Previous / next month"),
-    ("Enter", "Edit selected entity"),
-    ("F2", "Inline-edit Amount / Balance"),
-    ("Space", "Toggle Paid / Due"),
-    ("n", "Notes"),
-    ("Delete", "Delete selected entity"),
-    ("Ctrl+Shift+A", "Collapse / expand audit panel"),
-    ("Ctrl+Enter", "Save / Apply in a dialog"),
-    ("Escape", "Cancel a dialog"),
-]
+class NotesDialog(Dialog):
+    """This-month and Always notes of one entity (§5.2a)."""
+
+    def __init__(self, parent: QWidget | None, store: Store, entity: Entity, month: str) -> None:
+        super().__init__(parent, f"Notes — {entity.name}", scroll=False)
+        self.store, self.entity, self.month = store, entity, month
+        self.body.addWidget(label(f"Notes for {entity.name}", "heading"))
+        self.body.addWidget(label(f"This month ({month_title(month)})", "caption"))
+        self.this = QPlainTextEdit()
+        self.this.setPlaceholderText("e.g. confirmation number, date paid")
+        self.body.addWidget(self.this, 1)
+        self.body.addWidget(label("Always (shown in every month)", "caption"))
+        self.always = QPlainTextEdit()
+        self.always.setPlaceholderText("e.g. account number hint, phone, login site")
+        self.body.addWidget(self.always, 1)
+        row = store.conn.execute(
+            "SELECT note FROM month_entries WHERE entity_id = ? AND month = ?", (entity.id, month)
+        ).fetchone()
+        if row and row["note"]:
+            self.this.setPlainText(row["note"])
+        if entity.notes:
+            self.always.setPlainText(entity.notes)
+        self.set_buttons("Save", self.save, primary_tip="Save both notes (Ctrl+Enter).")
+        self.watch_keys(self.this, self.always)
+        self.resize(560, 460)
+        self.this.setFocus()
+
+    def save(self) -> None:
+        """Save both notes."""
+        self.store.save_notes(self.entity.id, self.month, self.this.toPlainText().rstrip("\n"),
+                              self.always.toPlainText().rstrip("\n"))
+        self.accept()
 
 
-def shortcuts_text() -> str:
-    return "\n".join(f"{k} — {v}" for k, v in SHORTCUTS)
+def notes_dialog(parent: QWidget | None, store: Store, entity: Entity, month: str) -> bool:
+    """Open the Notes dialog; True when saved."""
+    return bool(NotesDialog(parent, store, entity, month).exec())
+
+
+class DeactivateDialog(Dialog):
+    """Set an entity's end month (§5.2 Deactivate…), warning about dependents."""
+
+    def __init__(self, parent: QWidget | None, store: Store, entity: Entity, month: str) -> None:
+        super().__init__(parent, f"Deactivate — {entity.name}", scroll=False)
+        self.store, self.entity, self.month = store, entity, month
+        self.body.addWidget(label(f"Stop {entity.name}", "heading"))
+        self.body.addWidget(muted(f"{entity.name} stops after the end month. Earlier months keep it."))
+        form = QFormLayout()
+        self.entry = QLineEdit(month)
+        self.entry.setPlaceholderText("YYYY-MM")
+        self.entry.setToolTip("Last month this entity is shown and simulated.")
+        form.addRow("End month", self.entry)
+        self.body.addLayout(form)
+        self.warn = _error()
+        self.body.addWidget(self.warn)
+        self.entry.textChanged.connect(lambda _t: self.show_dependents())
+        self.show_dependents()
+        self.set_buttons("Deactivate", self.save, primary_tip="Set the end month (Ctrl+Enter).")
+        self.fit(460)
+        self.entry.setFocus()
+        self.entry.selectAll()
+
+    def show_dependents(self) -> None:
+        """Warn when a checking account or card is still used after the end month (§4.0)."""
+        if self.entity.kind not in ("checking", "card"):
+            return
+        try:
+            end = parse_month(self.entry.text().strip())
+        except ValidationError:
+            return
+        deps = [d for d in self.store.dependents(self.entity.id) if d.end_month is None or d.end_month > end]
+        self.warn.setText(("Still used after that month by: " + ", ".join(d.name for d in deps)) if deps else "")
+
+    def save(self) -> None:
+        """Set the end month; a blank one is refused (it would reactivate)."""
+        try:
+            end = parse_month(self.entry.text().strip())
+            self.store.update_entity(self.entity.id, {"end_month": end}, selected_month=self.month)
+        except ValidationError as exc:
+            self.warn.setText(str(exc))
+            return
+        self.accept()
+
+
+def deactivate_dialog(parent: QWidget | None, store: Store, entity: Entity, month: str) -> bool:
+    """Open the Deactivate dialog; True when saved."""
+    return bool(DeactivateDialog(parent, store, entity, month).exec())
+
+
+class PaycheckDialog(Dialog):
+    """Bi-weekly paychecks: build income rows month by month (§5.2b)."""
+
+    def __init__(self, parent: QWidget | None, store: Store, entity: Entity, month: str) -> None:
+        self.start = paychecks.defaults(store, entity, month)
+        super().__init__(parent, f"Bi-weekly paychecks — {self.start.base}")
+        self.store = store
+        self.body.addWidget(label("Bi-weekly paychecks", "heading"))
+        self.body.addWidget(muted(
+            "Starting in the first paycheck's month, each paycheck of a month gets its own income row. "
+            "Going month by month to the final month, rows move to the new day, and a third row appears "
+            "only when three paychecks land in a month. After the final month the rows carry on. "
+            "Run it again any time to recalculate."))
+        form = QFormLayout()
+        self.fields: dict[str, QLineEdit] = {}
+        for key, text, value, tip in (
+            ("first", "First paycheck", self.start.first.isoformat(),
+             "Date of the first paycheck (YYYY-MM-DD); rows start in its month."),
+            ("amount", "Amount per paycheck", plain_money(self.start.amount), "Each paycheck's amount."),
+            ("every", "Days between paychecks", str(self.start.every),
+             "15 by default; 14 is a strict every-other-week schedule."),
+            ("final", "Final month", self.start.final, "Last month adjusted (YYYY-MM); later months keep its days."),
+        ):
+            entry = QLineEdit(value)
+            entry.setToolTip(tip)
+            entry.textChanged.connect(lambda _t: self.update_preview())
+            self.fields[key] = entry
+            form.addRow(text, entry)
+        self.body.addLayout(form)
+        self.preview = muted("")
+        self.body.addWidget(self.preview)
+        self.warn = _error()
+        self.body.addWidget(self.warn)
+        self.update_preview()
+        self.set_buttons("Calculate", self.save, primary_tip="Build the rows (Ctrl+Enter).")
+        self.fit(520)
+        self.fields["amount"].setFocus()
+
+    def read(self) -> paychecks.Plan:
+        """Return the plan typed in the form; raises ValidationError with the reason."""
+        v = {k: e.text().strip() for k, e in self.fields.items()}
+        try:
+            first = date.fromisoformat(v["first"])
+        except ValueError:
+            raise ValidationError("First paycheck must be a date like 2027-01-02.") from None
+        try:
+            every = int(v["every"])
+        except ValueError:
+            raise ValidationError("Days between paychecks must be a whole number.") from None
+        amount = parse_money(v["amount"], allow_negative=False)
+        assert amount is not None  # allow_blank is off: blank text raises
+        return replace(self.start, first=first, amount=amount, every=every, final=parse_month(v["final"]))
+
+    def update_preview(self) -> None:
+        """Show the paycheck count, rows used and three-paycheck months, or the problem."""
+        try:
+            text = paychecks.describe(self.store, self.read())
+        except ValidationError as exc:
+            self.preview.setText("")
+            self.warn.setText(str(exc))
+            return
+        self.warn.setText("")
+        self.preview.setText(text)
+
+    def save(self) -> None:
+        """Build the rows (all or nothing)."""
+        try:
+            paychecks.apply_plan(self.store, self.read())
+        except ValidationError as exc:
+            self.warn.setText(str(exc))
+            return
+        self.accept()
+
+
+def paycheck_dialog(parent: QWidget | None, store: Store, entity: Entity, month: str) -> bool:
+    """Open the Bi-weekly dialog; True when the rows were built."""
+    return bool(PaycheckDialog(parent, store, entity, month).exec())
+
+
+class TypePicker(Dialog):
+    """Step 1 of Add: choose a type, grouped by kind."""
+
+    ORDER = ("expense", "income", "checking", "card", "loan")
+
+    def __init__(self, parent: QWidget | None, store: Store) -> None:
+        super().__init__(parent, "Add", scroll=False)
+        self.type_id: int | None = None
+        self.body.addWidget(label("What do you want to add?", "heading"))
+        types = sorted(store.types(),
+                       key=lambda t: (self.ORDER.index(t.kind) if t.kind in self.ORDER else 9, t.name.casefold()))
+        self.combo = QComboBox()
+        self.combo.setToolTip("Type of the new entity.")
+        for t in types:
+            self.combo.addItem(f"{t.name}  ·  {KIND_LABELS[t.kind]}", t.id)
+        self.body.addWidget(self.combo)
+        self.set_buttons("Next", self.save, primary_tip="Continue with this type (Ctrl+Enter).")
+        self.fit(440)
+        self.combo.setFocus()
+
+    def save(self) -> None:
+        """Close with the chosen type."""
+        data = self.combo.currentData()
+        self.type_id = None if data is None else int(data)
+        self.accept()
+
+
+def pick_type(parent: QWidget | None, store: Store) -> int | None:
+    """Return the type id for a new entity, or None when cancelled."""
+    dlg = TypePicker(parent, store)
+    return dlg.type_id if dlg.exec() else None
+

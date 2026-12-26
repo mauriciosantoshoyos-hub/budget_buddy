@@ -10,7 +10,7 @@ class PrefsTests(unittest.TestCase):
     def test_missing_file_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
             prefs = load_prefs(Path(tmp) / "missing.json")
-        self.assertEqual(prefs["theme"], "house-light")
+        self.assertEqual(prefs["theme"], "light")
         self.assertEqual(prefs["text_size"], 11)
         self.assertEqual(prefs["horizon"], 12)
         self.assertIsNone(prefs["last_viewed_month"])
@@ -38,7 +38,7 @@ class PrefsTests(unittest.TestCase):
             )
             prefs = load_prefs(path)
         self.assertEqual(prefs["text_size"], 32)
-        self.assertEqual(prefs["theme"], "house-light")
+        self.assertEqual(prefs["theme"], "light")
         self.assertEqual(prefs["horizon"], 12)
         self.assertIsNone(prefs["last_viewed_month"])
 
@@ -51,7 +51,7 @@ class PrefsTests(unittest.TestCase):
             save_prefs(
                 {
                     "text_size": 14,
-                    "theme": "house-dark",
+                    "theme": "dark",
                     "horizon": 6,
                     "last_viewed_month": "2026-04",
                     "sections_open": {
@@ -67,7 +67,7 @@ class PrefsTests(unittest.TestCase):
             )
             prefs = load_prefs(path)
         self.assertEqual(prefs["text_size"], 14)
-        self.assertEqual(prefs["theme"], "house-dark")
+        self.assertEqual(prefs["theme"], "dark")
         self.assertEqual(prefs["horizon"], 6)
         self.assertEqual(prefs["last_viewed_month"], "2026-04")
         self.assertFalse(prefs["sections_open"]["checking"])
@@ -75,6 +75,12 @@ class PrefsTests(unittest.TestCase):
     def test_legacy_theme_names(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "prefs.json"
-            path.write_text('{"theme": "dark"}', encoding="utf-8")
+            path.write_text('{"theme": "nord"}', encoding="utf-8")
             prefs = load_prefs(path)
-        self.assertEqual(prefs["theme"], "house-dark")
+        self.assertEqual(prefs["theme"], "dark")
+        for old, new in (("house-light", "light"), ("Solarized-Light", "light"), ("dusk", "dark")):
+            path_text = f'{{"theme": "{old}"}}'
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "prefs.json"
+                path.write_text(path_text, encoding="utf-8")
+                self.assertEqual(load_prefs(path)["theme"], new, old)

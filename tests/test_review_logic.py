@@ -1,6 +1,5 @@
 """Review fixes in audit, detection, wizard, paychecks and book reading (§5.2b, §6)."""
 
-import contextlib
 import os
 import tempfile
 import unittest
@@ -28,7 +27,6 @@ from budgetbuddy.wizard import (
     load_wizard_book,
 )
 from tests.test_audit import _BookWriter
-from tests.test_gui import _has_display, _walk
 
 
 class _Base(unittest.TestCase):
@@ -249,89 +247,6 @@ class BookReviewTests(unittest.TestCase):
         self.assertEqual(book_currency(book), "usd")
         self.assertTrue(book.is_foreign(book.account("eur")))
         self.assertNotIn("eur", [a.guid for a in book.step1_accounts()])
-
-
-@unittest.skipUnless(_has_display(), "no display")
-class WizardGuiReviewTests(unittest.TestCase):
-    def setUp(self):
-        import tkinter as tk
-
-        from budgetbuddy.db import InstanceLock
-        from budgetbuddy.prefs import default_prefs
-        from budgetbuddy.ui.main import MainWindow
-
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        for var, sub in (("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state")):
-            os.environ[var] = str(Path(self.tmp.name) / sub)
-        self.conn = create_new_db()
-        self.lock = InstanceLock()
-        self.lock.acquire()
-        self.root = tk.Tk()
-        prefs = default_prefs()
-        prefs["last_viewed_month"] = "2026-03"
-        self.win = MainWindow(self.root, self.conn, prefs, self.lock)
-        path = Path(self.tmp.name) / "book.gnucash"
-        w = _BookWriter(path)
-        for m in ("2026-01", "2026-02", "2026-03"):
-            w.tx(f"{m}-10", "Netflix", ("visa", -1599), ("food", 1599))
-            w.tx(f"{m}-07", "VISA PAY", ("bank", -1599), ("visa", 1599))
-        w.close()
-        self.book = Book(path)
-        t = {x.name: x.id for x in self.win.store.types()}
-        self.chk = self.win.store.add_entity({"type_id": t["Checking Account"], "name": "Checking",
-                                              "start_month": "2026-01", "balance": "0", "balance_as_of": "2026-01",
-                                              "gnucash_account": "bank"})
-
-    def tearDown(self):
-        from tkinter import TclError
-
-        self.book.close()
-        with contextlib.suppress(TclError):
-            self.win.close()
-        with contextlib.suppress(TclError):
-            self.root.destroy()
-
-    def test_ctrl_a_unbound_on_cards_page(self):
-        import tkinter as tk
-
-        from budgetbuddy.ui import wizard
-
-        top = tk.Toplevel(self.root)
-        top.bind("<Control-a>", lambda e: None)  # as step 1 leaves it
-        picked = [a for a in self.book.step1_accounts() if a.guid == "visa"]
-        wizard._step1_details(self.win, top, self.book, "2026-03", picked)
-        self.assertEqual(top.bind("<Control-a>"), "")
-        top.destroy()
-
-    def test_step2_requires_a_pick_for_unlinked_source(self):
-        import tkinter as tk
-        from unittest import mock
-
-        from budgetbuddy.ui import wizard
-
-        self.addCleanup(mock.patch.stopall)
-        mock.patch.object(wizard.messagebox, "showinfo").start()
-        top = tk.Toplevel(self.root)
-        wizard._step2(self.win, top, self.book, "2026-03", [])
-        self.root.update()
-        tree = next(w for w in _walk(top) if w.winfo_class() == "Treeview")
-        self.assertEqual(tree.set("0", "account"), "— pick —")
-        tree.selection_set("0")
-        self.root.update()
-        next(w for w in _walk(top) if w.winfo_class() == "TButton" and w.cget("text") == "Select all").invoke()
-        imp = next(w for w in _walk(top) if w.winfo_class() == "TButton" and w.cget("text") == "Import")
-        imp.invoke()
-        self.assertFalse([e for e in self.win.store.entities() if e.kind == "expense"])
-        box = next(w for w in _walk(top) if w.winfo_class() == "TCombobox")
-        box.current(0)
-        box.event_generate("<<ComboboxSelected>>")
-        self.root.update()
-        self.assertEqual(tree.set("0", "account"), "Checking")
-        with contextlib.suppress(tk.TclError):  # the window closes after the import
-            imp.invoke()
-        (exp,) = [e for e in self.win.store.entities() if e.kind == "expense"]
-        self.assertEqual(exp.pay_from, self.chk.id)
 
 
 if __name__ == "__main__":

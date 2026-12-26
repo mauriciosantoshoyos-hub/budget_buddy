@@ -5,12 +5,10 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
-import tkinter as tk
 from collections.abc import Callable
 from pathlib import Path
-from tkinter import messagebox
 
-from budgetbuddy import APP_NAME, SCHEMA_VERSION
+from budgetbuddy import SCHEMA_VERSION
 from budgetbuddy.applog import log_exception
 from budgetbuddy.db import (
     BACKUP_COUNT,
@@ -29,35 +27,24 @@ from budgetbuddy.db import (
 from budgetbuddy.errors import BudgetError, DatabaseDamagedError, SchemaTooNewError
 from budgetbuddy.paths import data_dir, db_path
 from budgetbuddy.prefs import load_prefs
-from budgetbuddy.ui.main import run_app
-from tkui import ensure_dpi_awareness
 
 
-def _default_theme_dialog(message: str) -> None:
-    root = tk.Tk()
-    root.withdraw()
-    messagebox.showerror(APP_NAME, message, parent=root)
-    root.destroy()
+def _show_error(message: str) -> None:
+    from budgetbuddy.ui.app import message as show
+
+    show(message, warn=True)
 
 
 def _ask_restore() -> bool:
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        return messagebox.askyesno(APP_NAME, "No database was found. Restore the newest backup?", parent=root)
-    finally:
-        root.destroy()
+    from budgetbuddy.ui.app import message as show
+
+    return show("No database was found. Restore the newest backup?", question=True)
 
 
 def _ask_restore_damaged(message: str) -> bool:
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        return messagebox.askyesno(
-            APP_NAME, f"{message}\n\nRestore the newest good backup?", icon="warning", parent=root
-        )
-    finally:
-        root.destroy()
+    from budgetbuddy.ui.app import message as show
+
+    return show(f"{message}\n\nRestore the newest good backup?", question=True, warn=True)
 
 
 def _never_restore(message: str) -> bool:
@@ -65,12 +52,9 @@ def _never_restore(message: str) -> bool:
 
 
 def _tell(message: str) -> None:
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        messagebox.showinfo(APP_NAME, message, parent=root)
-    finally:
-        root.destroy()
+    from budgetbuddy.ui.app import message as show
+
+    show(message)
 
 
 def _newer_backups_exist() -> bool:
@@ -159,28 +143,31 @@ def open_database(
 
 def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
-    ensure_dpi_awareness()
     data_dir().mkdir(parents=True, exist_ok=True)
     lock = InstanceLock()
     try:
         lock.acquire()
     except LockHeld as exc:
-        _default_theme_dialog(str(exc))
+        _show_error(str(exc))
         return 1
 
     conn = None
     try:
         prefs = load_prefs()
+        from budgetbuddy.ui.app import startup_theme
+
+        startup_theme(prefs)  # restore / integrity messages use the saved look (§8)
         conn = open_database(_ask_restore, _tell, _ask_restore_damaged)
-        run_app(conn=conn, prefs=prefs, lock=lock)
-        return 0
+        from budgetbuddy.ui.app import run_app
+
+        return run_app(conn=conn, prefs=prefs, lock=lock)
     except (SchemaTooNewError, DatabaseDamagedError) as exc:
-        _default_theme_dialog(str(exc))
+        _show_error(str(exc))
         return 1
     except Exception as exc:  # noqa: BLE001 - start-up failures are shown, not a traceback
         with contextlib.suppress(OSError):
             log_exception(exc)
-        _default_theme_dialog(str(exc))
+        _show_error(str(exc))
         return 1
     finally:
         if conn is not None:

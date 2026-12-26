@@ -424,7 +424,7 @@ class PrefsTests(unittest.TestCase):
             "last_viewed_month": "2027-13",
         })
         self.assertEqual((prefs["text_size"], prefs["theme"], prefs["horizon"], prefs["last_viewed_month"]),
-                         (32, "house-dark", 12, None))
+                         (32, "dark", 12, None))
         self.assertEqual(prefs["sections_open"], {**default_prefs()["sections_open"], "loans": False})
         # 8.5 rounds half up to 9; "7" is below the minimum 8; a bool or an overflowing string gets the default 11.
         self.assertEqual([prefs_from_json({"text_size": v})["text_size"] for v in (8.5, "7", True, "1e400")],
@@ -435,7 +435,7 @@ class PrefsTests(unittest.TestCase):
         given = {"theme": "nope", "horizon": 5, "text_size": "20", "sections_open": {}, "last_viewed_month": "2026-01",
                  "extra": 1}
         self.assertEqual(prefs_payload(given), {
-            "text_size": 20, "theme": "house-light", "sections_open": default_prefs()["sections_open"],
+            "text_size": 20, "theme": "light", "sections_open": default_prefs()["sections_open"],
             "last_viewed_month": "2026-01", "horizon": 12,
         })
         self.assertEqual(given["text_size"], "20")  # the input is not changed

@@ -1,16 +1,33 @@
-"""Main window: Month · Projections · Settings."""
+"""Main window: header (nav, Light / Dark, A− / A+) over the Month, Projections and Settings tabs."""
 
 from __future__ import annotations
 
 import contextlib
 import sqlite3
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+import sys
+from collections.abc import Callable
+from types import TracebackType
+from typing import Any
+
+from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtGui import QCloseEvent, QKeyEvent, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from budgetbuddy import APP_NAME, SCHEMA_VERSION
 from budgetbuddy.applog import log_exception
 from budgetbuddy.db import (
-    backup_path,
+    InstanceLock,
     connect,
     dump_app_data,
     export_json,
@@ -21,644 +38,504 @@ from budgetbuddy.db import (
     quick_check,
     rotate_backups,
 )
-from budgetbuddy.errors import BudgetError
+from budgetbuddy.errors import BookError, BudgetError
 from budgetbuddy.importdata import empty_dump, validated_dump
 from budgetbuddy.model import Store
-from budgetbuddy.money import format_money
+from budgetbuddy.paths import backup_path
 from budgetbuddy.prefs import MAX_TEXT_SIZE, MIN_TEXT_SIZE, save_prefs
-from budgetbuddy.ui.appearance import Appearance
 from budgetbuddy.ui.dialogs import (
+    ask_month,
     ask_year,
-    confirm_import,
-    first_run_month,
-    pick_export_path,
-    pick_import_path,
     restore_backup_dialog,
-    shortcuts_text,
-    text_with_scroll,
     types_dialog,
 )
-from budgetbuddy.ui.month_tab import MonthPane
-from budgetbuddy.ui.proj_tab import ProjPane
-from budgetbuddy.ui.wizard import import_from_gnucash
+from budgetbuddy.ui.logic import skipped_text
+from budgetbuddy.ui.month_page import MonthPage
+from budgetbuddy.ui.palette import THEME_IDS, THEME_LABELS
+from budgetbuddy.ui.proj_page import ProjPage
+from budgetbuddy.ui.settings_page import SettingsPage
+from budgetbuddy.ui.widgets import FocusTips, Prompts, Theme, button, is_typing, label
 from budgetbuddy.undo import UndoStack
-from tkui import (
-    FontSizeButtons,
-    ThemeManager,
-    ThemeSelector,
-    TooltipManager,
-    ensure_dpi_awareness,
-    header_bar,
-    scrollable,
-)
+
+TABS = ("Month", "Projections", "Settings")
 
 
-def skipped_text(skipped: tuple[str, ...], limit: int = 8) -> str:
-    """The import confirmation's list of spreadsheet rows that won't be added.
+class AppKeys(QObject):
+    """Text-size and theme keys everywhere, dialogs included, unless typing (§5.1a, §5.1b)."""
 
-    ``skipped`` holds one reason per row; ``limit`` caps how many are listed.
-    Returns "" when nothing is skipped, else a paragraph to append.
+    def __init__(self, window: MainWindow) -> None:
+        super().__init__(window)
+        self.window = window
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() != QEvent.Type.KeyPress or not isinstance(event, QKeyEvent):
+            return False
+        if not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            return False
+        if event.modifiers() & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.ShiftModifier) and \
+                event.key() not in (Qt.Key.Key_Plus,):
+            return False
+        actions: dict[int, Callable[[], None]] = {
+            Qt.Key.Key_Minus: lambda: self.window.bump_text(-1),
+            Qt.Key.Key_Plus: lambda: self.window.bump_text(1),
+            Qt.Key.Key_Equal: lambda: self.window.bump_text(1),
+            Qt.Key.Key_0: self.window.reset_text,
+            Qt.Key.Key_T: self.window.toggle_theme,
+        }
+        action = actions.get(event.key())
+        typing = is_typing(QApplication.focusWidget()) or (isinstance(obj, QWidget) and is_typing(obj))
+        if action is None or typing:
+            return False
+        action()
+        return True
+
+
+class MainWindow(QMainWindow):
+    """The one window (§5.1).
+
+    Args:
+        conn: the open database.
+        prefs: the loaded prefs (changed in place and saved on every change).
+        lock: the single-instance lock, released on close.
+        theme: the app's theme (Light / Dark, text size).
+        prompts: message boxes and file pickers; tests pass answering fakes.
     """
-    if not skipped:
-        return ""
-    lines = "\n".join(f"• {reason}" for reason in skipped[:limit])
-    more = f"\n… and {len(skipped) - limit} more" if len(skipped) > limit else ""
-    return f"\n\nNot added ({len(skipped)} rows):\n{lines}{more}"
 
-
-def audit_setting_texts(settings: dict) -> dict[str, str]:
-    """The Settings tab's audit fields as they are shown for editing.
-
-    ``settings`` is the stored settings row (``Store.settings()``). Returns
-    field key -> text, the same text a save compares against.
-    """
-    return {
-        "match_window_days": str(settings["match_window_days"]),
-        "tolerance_pct": str(settings["tolerance_pct"]),
-        "tolerance_abs": format_money(int(settings["tolerance_abs"])).replace("$", ""),
-        "stale_months": str(settings["stale_months"]),
-    }
-
-
-def _focus_is_entry(widget: tk.Misc | None) -> bool:
-    if widget is None:
-        return False
-    cls = widget.winfo_class()
-    return cls in ("TEntry", "Entry", "TCombobox", "TSpinbox", "Text", "Spinbox")
-
-
-class MainWindow:
-    def __init__(self, root: tk.Tk, conn: sqlite3.Connection, prefs: dict, lock) -> None:
-        self.root = root
+    def __init__(self, conn: sqlite3.Connection, prefs: dict[str, Any], lock: InstanceLock, theme: Theme,
+                 prompts: Prompts | None = None) -> None:
+        super().__init__()
         self.conn = conn
         self.prefs = prefs
         self.lock = lock
+        self.theme = theme
         self.store = Store(conn)
         self.undo = UndoStack()
-        theme = prefs.get("theme") or "house-light"
-        # §5.1a: text size runs 8–32 pt; the vendored tkui defaults to a 22 pt ceiling.
-        bounds = {"min_size": MIN_TEXT_SIZE, "max_size": MAX_TEXT_SIZE}
-        try:
-            self.manager = ThemeManager(root, theme=theme, size=11, **bounds)
-        except KeyError:
-            self.manager = ThemeManager(root, theme="house-light", size=11, **bounds)
-        self.appearance = Appearance(self.manager)
-        self.tooltips = TooltipManager(root)
-        self.selected_month = prefs.get("last_viewed_month")
-        self._building = True
-        self._build()
-        self._building = False
-        self._maybe_first_run_month()
+        self.prompts = prompts or Prompts(self)
+        self.selected_month: str | None = prefs.get("last_viewed_month")
+        self.closed = False
+        self.setWindowTitle(APP_NAME)
+        self.setMinimumSize(900, 600)
+        central = QWidget()
+        central.setObjectName("Page")
+        box = QVBoxLayout(central)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(0)
+        box.addWidget(self._header())
+        self.stack = QStackedWidget()
+        box.addWidget(self.stack, 1)
+        self.setCentralWidget(central)
+        self.month_page = MonthPage(self)
+        self.proj_page = ProjPage(self)
+        self.settings_page = SettingsPage(self)
+        for page in (self.month_page, self.proj_page, self.settings_page):
+            self.stack.addWidget(page)
+        self._shortcuts()
+        self.keys = AppKeys(self)
+        self.focus_tips = FocusTips(self)
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.installEventFilter(self.keys)
+            app.installEventFilter(self.focus_tips)
+        theme.changed.connect(self._theme_changed)
+        self._sync_header()
+        self._restore_geometry()
+        self.select_tab(0)
 
-    def _build(self) -> None:
-        self.root.title(APP_NAME)
-        self.root.minsize(800, 560)
-        bar = header_bar(self.root, APP_NAME, "Month · Projections · Settings", logo="B")
-        self.size_btns = FontSizeButtons(bar, on_change=self._on_tkui_state)
-        self.size_btns.pack(side="right", padx=(10, 0))
-        self.theme_sel = ThemeSelector(bar, on_change=self._on_tkui_state)
-        self.theme_sel.pack(side="right")
-        tips = self.tooltips
-        tips.attach(self.size_btns.smaller, "Smaller text (Ctrl+−)")
-        tips.attach(self.size_btns.larger, "Larger text (Ctrl++)")
-        if self.size_btns.reset_button is not None:
-            tips.attach(self.size_btns.reset_button, "Reset text size (Ctrl+0)")
-        tips.attach(self.theme_sel, "Colour theme. Ctrl+T toggles House Light / House Dark.")
+    # -- header ---------------------------------------------------------------
+    def _header(self) -> QFrame:
+        header = QFrame()
+        header.setObjectName("Header")
+        row = QHBoxLayout(header)
+        row.setContentsMargins(22, 12, 22, 12)
+        row.setSpacing(10)
+        logo = QLabel("B")
+        logo.setObjectName("Logo")
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo.setFixedSize(logo.fontMetrics().height() * 2 + 4, logo.fontMetrics().height() * 2 + 4)
+        self.logo = logo
+        title = QLabel(APP_NAME)
+        title.setObjectName("AppTitle")
+        row.addWidget(logo)
+        row.addWidget(title)
+        row.addSpacing(26)
+        self.nav = QButtonGroup(self)
+        self.nav.setExclusive(True)
+        self.nav_buttons: list[QPushButton] = []
+        for i, text in enumerate(TABS):
+            b = QPushButton(text)
+            b.setObjectName("NavButton")
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setToolTip(f"{text} (Ctrl+{i + 1})")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.nav.addButton(b, i)
+            self.nav_buttons.append(b)
+            row.addWidget(b)
+        self.nav.idClicked.connect(self.select_tab)
+        row.addStretch(1)
+        self.theme_group = QButtonGroup(self)
+        self.theme_buttons: dict[str, QPushButton] = {}
+        for i, tid in enumerate(THEME_IDS):
+            b = QPushButton(THEME_LABELS[tid])
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setProperty("segment", "left" if i == 0 else "right")
+            b.setToolTip("Light or Dark colors, everywhere at once. Ctrl+T switches.")
+            self.theme_group.addButton(b, i)
+            self.theme_buttons[tid] = b
+            row.addWidget(b)
+            if i == 0:
+                row.addSpacing(-row.spacing())
+        self.theme_group.idClicked.connect(lambda i: self.set_theme(THEME_IDS[i]))
+        row.addSpacing(14)
+        self.btn_smaller = button("A−", "Smaller text (Ctrl+−)", lambda: self.bump_text(-1))
+        self.btn_reset = button("A", "Reset text size (Ctrl+0)", self.reset_text)
+        self.btn_larger = button("A+", "Larger text (Ctrl++)", lambda: self.bump_text(1))
+        for b in (self.btn_smaller, self.btn_reset, self.btn_larger):
+            b.setProperty("flat", True)
+            row.addWidget(b)
+        self.size_label = label("", "caption")
+        self.size_label.setToolTip("Text size in points (8–32).")
+        row.addWidget(self.size_label)
+        return header
 
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        self.month_tab = ttk.Frame(self.notebook, padding=12)
-        self.proj_tab = ttk.Frame(self.notebook, padding=12)
-        self.settings_tab = ttk.Frame(self.notebook, padding=12)
-        self.notebook.add(self.month_tab, text="Month")
-        self.notebook.add(self.proj_tab, text="Projections")
-        self.notebook.add(self.settings_tab, text="Settings")
+    def _sync_header(self) -> None:
+        self.theme_buttons[self.theme.theme].setChecked(True)
+        self.btn_smaller.setEnabled(self.theme.size > MIN_TEXT_SIZE)
+        self.btn_larger.setEnabled(self.theme.size < MAX_TEXT_SIZE)
+        self.size_label.setText(f"{self.theme.size} pt")
+        fm = self.logo.fontMetrics()
+        self.logo.setFixedSize(fm.height() * 2 + 4, fm.height() * 2 + 4)
 
-        self._build_settings()
-        self.month_pane = MonthPane(self)
-        self.proj_pane = ProjPane(self)
-        self._bind_keys()
-        # Subscribe first so the saved size's apply re-fits the Month columns.
-        self.manager.subscribe(self._on_tkui_colors)
-        saved = int(self.prefs.get("text_size") or 11)
-        self.manager.apply(size=saved)
-        self._sync_size_buttons()
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+    def _theme_changed(self) -> None:
+        self.prefs["theme"] = self.theme.theme
+        self.prefs["text_size"] = self.theme.size
+        save_prefs(self.prefs)
+        self._sync_header()
 
-    def _build_settings(self) -> None:
-        # §5.1a: the Settings tab scrolls when large text makes it taller than the window.
-        outer, inner = scrollable(self.settings_tab, bg_key="bg")
-        outer.pack(fill="both", expand=True)
-        ttk.Label(inner, text="Theme and text size are in the header (dropdown, A− / A+ / Reset).").pack(anchor="w", pady=(0, 8))
-        ttk.Label(inner, text="GnuCash book path").pack(anchor="w", pady=(8, 0))
-        self.book_var = tk.StringVar(value=self.store.settings().get("gnucash_book") or "")
-        book_row = ttk.Frame(inner)
-        book_row.pack(fill="x")
-        book_entry = ttk.Entry(book_row, textvariable=self.book_var)
-        book_entry.pack(side="left", fill="x", expand=True)
-        btn_browse = ttk.Button(book_row, text="Browse…", command=self._browse_book)
-        btn_browse.pack(side="left", padx=(6, 0))
-        btn_save_book = ttk.Button(book_row, text="Save path", command=self._save_book_path)
-        btn_save_book.pack(side="left", padx=6)
-        self._build_audit_settings(inner)
-        btn_types = ttk.Button(inner, text="Types…", command=self._open_types)
-        btn_types.pack(anchor="w", pady=4)
-        btn_export = ttk.Button(inner, text="Export JSON…", command=self._export_json)
-        btn_export.pack(anchor="w", pady=4)
-        btn_import = ttk.Button(inner, text="Import JSON…", command=self._import_json)
-        btn_import.pack(anchor="w", pady=4)
-        btn_restore = ttk.Button(inner, text="Restore backup…", command=self._restore_backup)
-        btn_restore.pack(anchor="w", pady=4)
-        btn_reset = ttk.Button(inner, text="Reset all data…", command=self._reset_all)
-        btn_reset.pack(anchor="w", pady=4)
-        self.tooltips.attach(
-            btn_reset, "Delete every item, amount, status and note and start empty. A backup is made first."
-        )
-        btn_month = ttk.Button(inner, text="Change start month…", command=self._change_start_month)
-        btn_month.pack(anchor="w", pady=4)
-        btn_import_gc = ttk.Button(inner, text="Import from GnuCash…", command=self._import_gnucash)
-        btn_import_gc.pack(anchor="w", pady=4)
-        btn_import_sheet = ttk.Button(inner, text="Import budget spreadsheet…", command=self._import_sheet)
-        btn_import_sheet.pack(anchor="w", pady=4)
-        self.tooltips.attach(
-            btn_import_sheet,
-            "Read a .ods budget with one sheet per month (January … December) and add every row: "
-            "bills, loans, cards, card charges and income, with each month's amount, Paid/Due and notes.",
-        )
-        tips = self.tooltips
-        tips.attach(book_entry, "SQLite GnuCash book. The app never writes to it.")
-        tips.attach(btn_browse, "Choose a .gnucash SQLite book.")
-        tips.attach(btn_save_book, "Save the typed book path.")
-        tips.attach(btn_types, "Add, rename, or remove types.")
-        tips.attach(btn_export, "Export all data to JSON (includes notes).")
-        tips.attach(btn_import, "Replace all data from a JSON export.")
-        tips.attach(btn_restore, "Restore a rotated database backup.")
-        tips.attach(btn_month, "Change the month BudgetBuddy starts on (YYYY-MM).")
-        tips.attach(btn_import_gc, "Scan the book and add checking, cards, and loans for the start month.")
+    def set_theme(self, theme: str) -> None:
+        """Use Light or Dark."""
+        self.theme.set_theme(theme)
 
-        ttk.Label(inner, text="Keyboard shortcuts", font=self.appearance.fonts["heading"]).pack(anchor="w", pady=(16, 4))
-        box_hold, box = text_with_scroll(inner, height=16, wrap="none")
-        box_hold.pack(fill="both", expand=True)
-        box.insert("1.0", shortcuts_text())
-        box.configure(state="disabled")
-        self.appearance.style_widget(box)
-        self._settings_shortcuts = box
+    def toggle_theme(self) -> None:
+        """Ctrl+T: switch Light / Dark."""
+        self.theme.toggle()
 
-    def _build_audit_settings(self, inner: ttk.Frame) -> None:
-        """Match window, default tolerance, stale months (§5.1, limits §4.0d).
+    def bump_text(self, delta: int) -> None:
+        """A− / A+: one point smaller or larger (8–32)."""
+        self.theme.bump(delta)
 
-        Each field saves on Enter or when it loses focus, after validation.
-        """
-        box = ttk.Frame(inner)
-        box.pack(anchor="w", pady=(10, 4), fill="x")
-        ttk.Label(box, text="Audit", font=self.appearance.fonts["heading"]).grid(row=0, column=0, columnspan=4, sticky="w")
-        cur = audit_setting_texts(self.store.settings())
-        fields = (
-            ("match_window_days", "Match window (days)", cur["match_window_days"], "Days either side of the due date a GnuCash transaction can match (0–31)."),
-            ("tolerance_pct", "Tolerance %", cur["tolerance_pct"], "Amount drift only beyond max(this % of the amount, the $ below). 0–100."),
-            ("tolerance_abs", "Tolerance $", cur["tolerance_abs"], "Minimum drift in dollars before it's reported."),
-            ("stale_months", "Stale months", cur["stale_months"], "Flag a monthly item with no GnuCash match in this many months (1–24)."),
-        )
-        self._settings_err = ttk.Label(box, text="", style="Danger.TLabel")
-        self._settings_vars = {}
-        for i, (key, label, value, tip) in enumerate(fields):
-            ttk.Label(box, text=label).grid(row=1 + i // 2, column=(i % 2) * 2, sticky="w", padx=(0, 6), pady=2)
-            var = tk.StringVar(value=value)
-            ent = ttk.Entry(box, textvariable=var, width=10)
-            ent.grid(row=1 + i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=(0, 18), pady=2)
-            self._settings_vars[key] = (var, value)
-            ent.bind("<Return>", lambda e, k=key: self._save_audit_setting(k))
-            ent.bind("<KP_Enter>", lambda e, k=key: self._save_audit_setting(k))
-            ent.bind("<FocusOut>", lambda e, k=key: self._save_audit_setting(k))
-            self.tooltips.attach(ent, tip)
-        self._settings_err.grid(row=3, column=0, columnspan=4, sticky="w")
+    def reset_text(self) -> None:
+        """Back to the default text size."""
+        self.theme.reset_size()
 
-    def _reload_settings(self) -> None:
-        """Show the stored Settings again after the data was replaced (§5.1).
+    def select_tab(self, index: int) -> None:
+        """Show the Month (0), Projections (1) or Settings (2) tab."""
+        self.stack.setCurrentIndex(index)
+        self.nav_buttons[index].setChecked(True)
 
-        Each field's "last saved" text is reset too, so a value typed after a
-        JSON import, Reset or Restore is compared with what is stored now.
-        """
-        stored = self.store.settings()
-        for key, text in audit_setting_texts(stored).items():
-            var, _last = self._settings_vars[key]
-            var.set(text)
-            self._settings_vars[key] = (var, text)
-        self._settings_err.configure(text="")
-        self.book_var.set(stored.get("gnucash_book") or "")
+    def current_tab(self) -> int:
+        """Return the index of the tab shown."""
+        return self.stack.currentIndex()
 
-    def _save_audit_setting(self, key: str) -> None:
-        var, last = self._settings_vars[key]
-        raw = var.get().strip()
-        if raw == last:
+    # -- keys -----------------------------------------------------------------
+    def _shortcuts(self) -> None:
+        def add(seq: str, action: Callable[[], None]) -> None:
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.activated.connect(action)
+
+        add("Ctrl+Z", self.undo_last)
+        add("Ctrl+1", lambda: self._tab_key(0))
+        add("Ctrl+2", lambda: self._tab_key(1))
+        add("Ctrl+3", lambda: self._tab_key(2))
+        add("Ctrl+N", self._add_key)
+        add("Alt+Left", lambda: self.month_step(-1))
+        add("Alt+Right", lambda: self.month_step(1))
+        add("Ctrl+Shift+A", self._audit_key)
+
+    def _blocked(self) -> bool:
+        return is_typing(QApplication.focusWidget()) or QApplication.activeModalWidget() is not None
+
+    def _tab_key(self, index: int) -> None:
+        if not self._blocked():
+            self.select_tab(index)
+
+    def _add_key(self) -> None:
+        if not self._blocked() and self.current_tab() == 0:
+            self.month_page.add()
+
+    def month_step(self, delta: int) -> None:
+        """Alt+Left / Alt+Right: previous / next month (Month tab only)."""
+        if not self._blocked() and self.current_tab() == 0:
+            self.month_page.step(delta)
+
+    def _audit_key(self) -> None:
+        if not self._blocked() and self.current_tab() == 0:
+            self.month_page.toggle_audit()
+
+    def undo_last(self) -> None:
+        """Ctrl+Z: undo the last action of this session."""
+        if self._blocked():
             return
-        try:
-            self.store.update_settings(**{key: raw})
-        except BudgetError as exc:
-            self._settings_err.configure(text=str(exc))
-            return
-        self._settings_err.configure(text="")
-        self._settings_vars[key] = (var, raw)
-        # A Settings change marks audit findings out of date (§6.4).
-        self.month_pane.audit.data_changed(self.selected_month)
+        if self.undo.undo():
+            self.refresh_all()
+        else:
+            QApplication.beep()
 
-    def _browse_book(self) -> None:
-        path = filedialog.askopenfilename(
-            parent=self.root,
-            title="GnuCash book",
-            filetypes=[
-                ("GnuCash", "*.gnucash"),
-                ("SQLite", "*.sqlite *.db"),
-                ("All files", "*.*"),
-            ],
-        )
-        if not path:
-            return
-        self.book_var.set(path)
-        self._save_book_path()
+    # -- refresh --------------------------------------------------------------
+    def refresh_projections(self) -> None:
+        """Redraw the Projections tab (it may not exist yet during start-up)."""
+        page = getattr(self, "proj_page", None)
+        if page is not None:
+            page.refresh()
 
-    def _save_book_path(self) -> None:
-        path = self.book_var.get().strip()
+    def refresh_all(self) -> None:
+        """Redraw the Month and Projections tabs from the database."""
+        self.month_page.refresh()
+
+    # -- settings actions -----------------------------------------------------
+    def browse_book(self) -> None:
+        """Choose a GnuCash book and save its path."""
+        path = self.prompts.open_file("GnuCash book", "GnuCash (*.gnucash);;SQLite (*.sqlite *.db);;All files (*)")
+        if path is None:
+            return
+        self.settings_page.book.setText(str(path))
+        self.save_book_path()
+
+    def save_book_path(self) -> None:
+        """Save the typed book path and say how many accounts can be imported."""
+        path = self.settings_page.book.text().strip()
         try:
             self.store.update_settings(gnucash_book=path)
         except BudgetError as exc:
-            self._fail(exc)
+            self.fail(exc)
             return
         if not path:
             return
-        from budgetbuddy.errors import BookError
         from budgetbuddy.gnucash import Book
 
         try:
             book = Book(path)
         except BookError as exc:
-            messagebox.showerror(APP_NAME, str(exc), parent=self.root)
+            self.prompts.error(str(exc))
             return
         n = len(book.step1_accounts())
         book.close()
-        messagebox.showinfo(
-            APP_NAME,
-            f"Book saved. {n} checking/card/loan account(s) can be imported.\n"
-            "Use Import from GnuCash… to scan them into the start month.",
-            parent=self.root,
-        )
+        self.prompts.info(f"Book saved. {n} checking/card/loan account(s) can be imported.\n"
+                          "Use Import from GnuCash… to scan them into the selected month.")
 
-    def _change_start_month(self) -> None:
-        month = first_run_month(self.root, self.appearance, initial=self.selected_month)
-        if not month:
-            return
-        self.selected_month = month
-        self.prefs["last_viewed_month"] = month
-        save_prefs(self.prefs)
-        self.month_pane._fill_months()
-        self.month_pane.refresh()
+    def change_start_month(self) -> None:
+        """Pick another month to show."""
+        month = ask_month(self, self.selected_month)
+        if month:
+            self.month_page.set_month(month)
 
-    def _import_gnucash(self) -> None:
-        # The whole wizard (accounts + recurring items) is one undo step (§5.3).
+    def import_gnucash(self) -> None:
+        """Open the Import from GnuCash wizard (one undo step for the whole import)."""
+        from budgetbuddy.ui.wizard import import_from_gnucash
+
         with self.undo.action(self.conn):
             import_from_gnucash(self)
-        self.month_pane.refresh()
-        self.proj_pane.refresh()
+        self.refresh_all()
 
-    def _open_types(self) -> None:
+    def open_types(self) -> None:
+        """Open the Types dialog (one undo step)."""
         with self.undo.action(self.conn):
-            types_dialog(self.root, self.store, self.appearance, on_saved=self._after_types)
+            types_dialog(self, self.store, self.refresh_all)
+        self.refresh_all()
 
-    def _after_types(self) -> None:
-        self.month_pane.refresh()
-
-    def _export_json(self) -> None:
-        path = pick_export_path(self.root)
-        if not path:
+    def export_json(self) -> None:
+        """Export all data to a JSON file."""
+        self.prompts.info("The export file includes notes.", "Export")
+        path = self.prompts.save_file("Export JSON", "JSON (*.json);;All files (*)", "budgetbuddy.json")
+        if path is None:
             return
         try:
             export_json(self.conn, path)
         except OSError as exc:
-            self._fail(exc)
+            self.fail(exc)
 
-    def _import_json(self) -> None:
-        path = pick_import_path(self.root)
-        if not path:
+    def import_json(self) -> None:
+        """Replace all data from a JSON export, after a confirmation (not undoable)."""
+        path = self.prompts.open_file("Import JSON", "JSON (*.json);;All files (*)")
+        if path is None:
             return
         try:
-            data = parse_export(path.read_text(encoding="utf-8"))
-            migrated = validated_dump(data)
+            migrated = validated_dump(parse_export(path.read_text(encoding="utf-8")))
         except (OSError, BudgetError, ValueError) as exc:
-            messagebox.showerror(APP_NAME, str(exc), parent=self.root)
+            self.prompts.error(str(exc))
             return
         healthy = quick_check(self.conn)
-        if not confirm_import(self.root, rotated=healthy):
+        extra = ("A backup of the current database is made first." if healthy
+                 else "The current database failed an integrity check, so it will not be backed up.")
+        if not self.prompts.ask(f"Import replaces everything. This cannot be undone. {extra}", "Import JSON",
+                                ok="Import", danger=True):
             return
-        try:
-            if healthy:
-                rotate_backups(self.conn)
-            load_app_data_into(self.conn, migrated)
-            self.conn.commit()
-            self.undo.clear()
-            self.store = Store(self.conn)
-        except Exception as exc:  # noqa: BLE001 - roll back any failure, then report it
-            self.conn.rollback()
-            self._fail(exc)
-            return
-        self._data_replaced()
+        self._replace_data(lambda: load_app_data_into(self.conn, migrated), healthy)
 
-    def _reset_all(self) -> None:
+    def reset_all(self) -> None:
+        """Empty every item, amount, status and note, after a backup."""
         healthy = quick_check(self.conn)
-        backup_note = (
-            "A backup is made first (Settings → Restore backup… brings it back)."
-            if healthy
-            else "The database failed an integrity check, so no backup can be made."
-        )
-        if not messagebox.askyesno(
-            APP_NAME,
-            "Delete ALL items, amounts, Paid/Due and notes and start empty?\n\n" + backup_note,
-            icon="warning",
-            default="no",
-            parent=self.root,
-        ):
+        note = ("A backup is made first (Settings → Restore backup… brings it back)." if healthy
+                else "The database failed an integrity check, so no backup can be made.")
+        if not self.prompts.ask("Delete ALL items, amounts, Paid/Due and notes and start empty?\n\n" + note,
+                                "Reset all data", ok="Delete everything", danger=True):
             return
-        try:
-            if healthy:
-                rotate_backups(self.conn)
-            load_app_data_into(self.conn, empty_dump())
-            self.conn.commit()
-            self.undo.clear()
-            self.store = Store(self.conn)
-        except Exception as exc:  # noqa: BLE001 - roll back any failure, then report it
-            self.conn.rollback()
-            self._fail(exc)
-            return
-        self._data_replaced()
+        self._replace_data(lambda: load_app_data_into(self.conn, empty_dump()), healthy)
 
-    def _restore_backup(self) -> None:
+    def restore_backup(self) -> None:
+        """Replace the database with a chosen backup (not undoable)."""
         backups = list_backups()
         if not backups:
-            messagebox.showinfo(APP_NAME, "No backups yet.", parent=self.root)
+            self.prompts.info("No backups yet.")
             return
-        n = restore_backup_dialog(self.root, backups, self.appearance)
+        n = restore_backup_dialog(self, backups, self.prompts)
         if n is None:
             return
-        src_path = backup_path(n)
         try:
-            src = connect(src_path, readonly=True)
+            src = connect(backup_path(n), readonly=True)
             data = dump_app_data(src)
             src.close()
             if int(data["schema_version"]) > SCHEMA_VERSION:
                 raise BudgetError("That backup is from a newer version.")
-            healthy = quick_check(self.conn)
-            if healthy:
-                rotate_backups(self.conn)
+        except Exception as exc:  # noqa: BLE001 - nothing was changed; report it
+            self.fail(exc)
+            return
+
+        def write() -> None:
             load_app_data_into(self.conn, data)
             if int(data["schema_version"]) < SCHEMA_VERSION:
                 migrate(self.conn)
+
+        self._replace_data(write, quick_check(self.conn))
+
+    def _replace_data(self, write: Callable[[], None], healthy: bool) -> None:
+        try:
+            if healthy:
+                rotate_backups(self.conn)
+            write()
             self.conn.commit()
             self.undo.clear()
             self.store = Store(self.conn)
         except Exception as exc:  # noqa: BLE001 - roll back any failure, then report it
             self.conn.rollback()
-            self._fail(exc)
+            self.fail(exc)
             return
-        self._data_replaced()
+        self.data_replaced()
 
-    def _import_sheet(self) -> None:
+    def data_replaced(self) -> None:
+        """JSON import / Reset / Restore: clear findings and redraw everything (§6.4)."""
+        self.settings_page.reload()
+        self.month_page.audit.clear()
+        self.month_page.fill_months()
+        self.refresh_all()
+        self.prompts.info("Data replaced.")
+
+    def import_sheet(self) -> None:
+        """Import a .ods budget spreadsheet (one sheet per month), after a backup."""
         from budgetbuddy.sheet_import import apply_plan, plan_from_file, year_from_name
 
-        path = filedialog.askopenfilename(
-            parent=self.root,
-            title="Import budget spreadsheet",
-            filetypes=[("OpenDocument spreadsheet", "*.ods"), ("All files", "*.*")],
-        )
-        if not path:
+        path = self.prompts.open_file("Import budget spreadsheet",
+                                      "OpenDocument spreadsheet (*.ods);;All files (*)")
+        if path is None:
             return
         # §1.1: never fall back to the clock's year; ask when the name has none.
-        year = year_from_name(path)
+        year = year_from_name(str(path))
         if year is None:
-            year = ask_year(self.root, self.appearance, path)
+            year = ask_year(self, path)
             if year is None:
                 return
         try:
-            plan = plan_from_file(path, self.store, year)
+            plan = plan_from_file(str(path), self.store, year)
         except BudgetError as exc:
-            messagebox.showerror(APP_NAME, str(exc), parent=self.root)
+            self.prompts.error(str(exc))
             return
         kinds: dict[str, int] = {}
         for item in plan.items:
             kinds[item.kind] = kinds.get(item.kind, 0) + 1
         summary = ", ".join(f"{n} {k}" for k, n in kinds.items())
-        if not messagebox.askokcancel(
-            APP_NAME,
+        if not self.prompts.ask(
             f"Add {len(plan.items)} items from {plan.first} to {plan.last} ({summary})?\n\n"
             "Items whose name already exists are kept as they are. A backup is made first. "
-            "Balances aren't in the spreadsheet: set them with Edit afterwards."
-            + skipped_text(plan.skipped),
-            parent=self.root,
+            "Balances aren't in the spreadsheet: set them with Edit afterwards." + skipped_text(plan.skipped),
+            "Import budget spreadsheet", ok="Import",
         ):
             return
         try:
             if quick_check(self.conn):
                 rotate_backups(self.conn)
-            # apply_plan puts every table back as it was when it fails part-way.
-            counts = apply_plan(self.store, plan)
+            counts = apply_plan(self.store, plan)  # puts every table back when it fails part-way
         except Exception as exc:  # noqa: BLE001 - nothing was kept; report it
             self.conn.rollback()
-            self.month_pane.refresh()
+            self.refresh_all()
             if isinstance(exc, BudgetError):
-                messagebox.showerror(APP_NAME, str(exc), parent=self.root)
+                self.prompts.error(str(exc))
             else:
-                self._fail(exc)
+                self.fail(exc)
             return
         # Like JSON import, a spreadsheet import isn't an undo step (a backup is made instead).
         self.undo.clear()
-        self.month_pane.audit.clear()
+        self.month_page.audit.clear()
         moved = ""
-        month = self.selected_month
-        if not month or month < plan.first:
-            # The imported items start after the month on screen: show their first month.
-            self.month_pane._set_month(plan.first)
+        if not self.selected_month or self.selected_month < plan.first:
+            self.month_page.set_month(plan.first)
             moved = f"\n\nShowing {plan.first}, the first imported month."
         else:
-            self.month_pane._fill_months()
-            self.month_pane.refresh()
-        self.proj_pane.refresh()
-        messagebox.showinfo(
-            APP_NAME,
-            f"Added {counts['created']} items ({counts['reused']} already existed).{moved}",
-            parent=self.root,
-        )
+            self.month_page.fill_months()
+            self.refresh_all()
+        self.prompts.info(f"Added {counts['created']} items ({counts['reused']} already existed).{moved}")
 
-    def _data_replaced(self) -> None:
-        """JSON import / Reset / Restore backup: clear findings and redraw everything (§6.4)."""
-        self._reload_settings()
-        self.month_pane.audit.clear()
-        self.month_pane._fill_months()
-        self.month_pane.refresh()
-        self.proj_pane.refresh()
-        messagebox.showinfo(APP_NAME, "Data replaced.", parent=self.root)
-
-    def _maybe_first_run_month(self) -> None:
-        if self.prefs.get("last_viewed_month"):
-            return
-        month = first_run_month(self.root, self.appearance)
-        if month is None:
-            self.close()
-            return
-        self.selected_month = month
-        self.prefs["last_viewed_month"] = month
-        save_prefs(self.prefs)
-        self.month_pane._fill_months()
-        self.month_pane.refresh()
-
-    def _on_tkui_state(self, state=None) -> None:
-        if state is None:
-            state = self.manager.state()
-        self.prefs["theme"] = state["theme"]
-        self.prefs["text_size"] = state["size"]
-        save_prefs(self.prefs)
-        self._sync_size_buttons()
-        self.proj_pane.refresh()
-        if getattr(self, "_settings_shortcuts", None) is not None:
-            self.appearance.style_widget(self._settings_shortcuts)
-
-    def _on_tkui_colors(self, _colors=None) -> None:
-        if getattr(self, "month_pane", None) is not None:
-            # A repaint isn't a data change: keep audit findings current.
-            audit = self.month_pane.audit
-            audit._busy, was = True, audit._busy
-            try:
-                self.month_pane.refresh()
-            finally:
-                audit._busy = was
-        if getattr(self, "proj_pane", None) is not None:
-            self.proj_pane.refresh()
-
-    def _on_theme(self) -> None:
-        self._on_tkui_state()
-
-    def _sync_size_buttons(self) -> None:
-        self.size_btns.smaller.state(["disabled"] if self.appearance.text_size <= MIN_TEXT_SIZE else ["!disabled"])
-        self.size_btns.larger.state(["disabled"] if self.appearance.text_size >= MAX_TEXT_SIZE else ["!disabled"])
-
-    def _bump_text(self, delta: int) -> None:
-        self.appearance.bump(delta)
-        self._sync_size_buttons()
-        self._on_tkui_state()
-
-    def _reset_text(self) -> None:
-        self.appearance.reset_text_size()
-        self._sync_size_buttons()
-        self._on_tkui_state()
-
-    def _bind_keys(self) -> None:
-        root = self.root
-        root.bind_all("<Control-z>", self._on_undo)
-        root.bind_all("<Control-Z>", self._on_undo)
-        root.bind_all("<Control-Key-1>", lambda e: self._tab(0))
-        root.bind_all("<Control-Key-2>", lambda e: self._tab(1))
-        root.bind_all("<Control-Key-3>", lambda e: self._tab(2))
-        root.bind_all("<Control-minus>", lambda e: self._key_text(-1))
-        root.bind_all("<Control-plus>", lambda e: self._key_text(1))
-        root.bind_all("<Control-equal>", lambda e: self._key_text(1))
-        root.bind_all("<Control-0>", lambda e: self._key_reset())
-        root.bind_all("<Control-t>", lambda e: self._key_theme())
-        root.bind_all("<Control-T>", lambda e: self._key_theme())
-        root.bind_all("<Control-n>", lambda e: self._month_add())
-        root.bind_all("<Control-N>", lambda e: self._month_add())
-        root.bind_all("<Alt-Left>", lambda e: self._month_step(-1))
-        root.bind_all("<Alt-Right>", lambda e: self._month_step(1))
-        root.bind_all("<Control-Shift-KeyPress-A>", lambda e: self._toggle_audit())
-        root.bind_all("<Control-Shift-KeyPress-a>", lambda e: self._toggle_audit())
-
-    def _on_month_tab(self) -> bool:
-        return self.notebook.index("current") == 0
-
-    def _month_add(self):
-        if self._typing() or self._modal_open() or not self._on_month_tab():
-            return "break"
-        self.month_pane.add()
-        return "break"
-
-    def _month_step(self, delta: int):
-        # §5.1b: Alt+←/→ are Month-tab keys.
-        if self._typing() or self._modal_open() or not self._on_month_tab():
-            return "break"
-        self.month_pane._step(delta)
-        return "break"
-
-    def _toggle_audit(self):
-        """Ctrl+Shift+A: collapse / expand the audit panel (§5.1, §5.1b)."""
-        if self._typing() or self._modal_open() or not self._on_month_tab():
-            return "break"
-        self.month_pane.toggle_audit()
-        return "break"
-
-    def _typing(self) -> bool:
-        return _focus_is_entry(self.root.focus_get())
-
-    def _modal_open(self) -> bool:
-        # Every modal dialog holds the grab (dialogs.begin_modal), nested ones included.
-        try:
-            return self.root.grab_current() is not None
-        except (tk.TclError, KeyError):
-            # A grab on a window tkinter doesn't know (e.g. a native message box).
+    # -- start-up and close ---------------------------------------------------
+    def maybe_first_run_month(self) -> bool:
+        """Ask for the start month on first run; False when cancelled (the app then exits)."""
+        if self.selected_month:
             return True
+        month = ask_month(self)
+        if month is None:
+            return False
+        self.month_page.set_month(month)
+        return True
 
-    def _on_undo(self, _event=None):
-        if self._typing() or self._modal_open():
-            return "break"
-        if self.undo.undo():
-            self.month_pane.refresh()
-            self.proj_pane.refresh()
-        else:
-            self.root.bell()
-        return "break"
+    def fail(self, exc: BaseException) -> None:
+        """Log an unexpected error and say so."""
+        with contextlib.suppress(OSError):
+            log_exception(exc)
+        self.prompts.error("Something went wrong — details in the log")
 
-    def _tab(self, index: int):
-        if self._typing() or self._modal_open():
-            return "break"
-        self.notebook.select(index)
-        return "break"
+    def _restore_geometry(self) -> None:
+        screen = self.screen().availableGeometry() if self.screen() is not None else None
+        width, height = 1320, 860
+        if screen is not None:
+            width, height = min(width, screen.width() - 40), min(height, screen.height() - 60)
+        self.resize(width, height)
 
-    def _key_text(self, delta: int):
-        if self._typing():
-            return None
-        self._bump_text(delta)
-        return "break"
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self.shutdown()
+        super().closeEvent(event)
 
-    def _key_reset(self):
-        if self._typing():
-            return None
-        self._reset_text()
-        return "break"
-
-    def _key_theme(self):
-        if self._typing():
-            return None
-        self.appearance.toggle_theme()
-        self._on_tkui_state()
-        return "break"
-
-    def _fail(self, exc: BaseException) -> None:
-        log_exception(exc)
-        messagebox.showerror(
-            APP_NAME,
-            "Something went wrong — details in the log",
-            parent=self.root,
-        )
-
-    def close(self) -> None:
+    def shutdown(self) -> None:
+        """Close the database and release the lock (once)."""
+        if self.closed:
+            return
+        self.closed = True
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.removeEventFilter(self.keys)
+            app.removeEventFilter(self.focus_tips)
         with contextlib.suppress(sqlite3.Error):
             self.conn.close()
         with contextlib.suppress(OSError):
             self.lock.release()
-        self.root.destroy()
 
 
-def run_app(*, conn, prefs, lock, root: tk.Tk | None = None) -> tk.Tk:
-    ensure_dpi_awareness()
-    own = root is None
-    if root is None:
-        root = tk.Tk()
-    MainWindow(root, conn, prefs, lock)
-    if own:
-        root.mainloop()
-    return root
+def install_excepthook(window: MainWindow) -> None:
+    """Log an exception a slot didn't handle and show a short message instead of a traceback."""
+
+    def hook(kind: type[BaseException], exc: BaseException, tb: TracebackType | None) -> None:
+        with contextlib.suppress(OSError):
+            log_exception(exc)
+        with contextlib.suppress(Exception):
+            window.store.conn.rollback()
+        window.prompts.error("Something went wrong — details in the log")
+
+    sys.excepthook = hook

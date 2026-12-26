@@ -22,17 +22,18 @@ from budgetbuddy.paths import prefs_path
 DEFAULT_TEXT_SIZE = 11
 MIN_TEXT_SIZE = 8
 MAX_TEXT_SIZE = 32
-DEFAULT_THEME = "house-light"
-LEGACY_THEMES = {"light": "house-light", "dark": "house-dark"}
-THEMES = (
-    "house-light",
-    "house-dark",
-    "nord",
-    "dusk",
-    "solarized-light",
-    "solarized-dark",
-    "high-contrast",
-)
+DEFAULT_THEME = "light"
+THEMES = ("light", "dark")
+# Theme names saved by the older tkinter UI, mapped to the Light / Dark choice.
+LEGACY_THEMES = {
+    "house-light": "light",
+    "solarized-light": "light",
+    "house-dark": "dark",
+    "nord": "dark",
+    "dusk": "dark",
+    "solarized-dark": "dark",
+    "high-contrast": "dark",
+}
 HORIZONS = (3, 6, 12, 24)
 DEFAULT_HORIZON = 12
 
@@ -119,7 +120,7 @@ def prefs_from_json(data: Any) -> dict[str, Any]:
         prefs["text_size"] = clamp_text_size(data["text_size"])
     theme = data.get("theme")
     if isinstance(theme, str):
-        key = LEGACY_THEMES.get(theme.lower(), theme)
+        key = LEGACY_THEMES.get(theme.lower(), theme.lower())
         if key in THEMES:
             prefs["theme"] = key
     horizon = data.get("horizon")
