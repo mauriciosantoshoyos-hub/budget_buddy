@@ -1,4 +1,4 @@
-# Run every test on Linux, macOS and Windows on each push and pull request.
+# Run every test on Linux and Windows on each push and pull request (macOS is not run here).
 name: tests
 
 on:
@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       QT_QPA_PLATFORM: offscreen

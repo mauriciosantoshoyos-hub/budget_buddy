@@ -66,7 +66,7 @@ To start it again later, run the last line from the `budget_buddy` folder. To tr
 python3 -m unittest discover -s tests
 ```
 
-Window tests run offscreen (`QT_QPA_PLATFORM=offscreen`, set by the tests) and are skipped without PySide6. To run them on a real X server: `QT_QPA_PLATFORM=xcb xvfb-run -a python3 -m unittest discover -s tests`. Type checks: `mypy --strict budgetbuddy/ui`; lint: `ruff check budgetbuddy tests scripts`. GitHub Actions runs all three on Linux, macOS and Windows on every push (`.github/workflows/tests.yml`).
+Window tests run offscreen (`QT_QPA_PLATFORM=offscreen`, set by the tests) and are skipped without PySide6. To run them on a real X server: `QT_QPA_PLATFORM=xcb xvfb-run -a python3 -m unittest discover -s tests`. Type checks: `mypy --strict budgetbuddy/ui`; lint: `ruff check budgetbuddy tests scripts`. GitHub Actions runs all three on Linux and Windows on every push; macOS is not tested there (`.github/workflows/tests.yml`).
 
 `python3 scripts/screenshots.py OUT_DIR [--dark] [--size N]` renders every screen with sample data (this is how `docs/screenshot-month.png` is made, with `--only month`).
 

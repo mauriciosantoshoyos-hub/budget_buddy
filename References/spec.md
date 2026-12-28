@@ -136,7 +136,7 @@ These words mean exactly this everywhere: spec, code (class, column and function
 * Python 3 standard library plus **PySide6** (Qt 6, LGPL, used as shared libraries) for the window. The calculation core (§9) imports no Qt.  
 * Charts are drawn with `QPainter` (no matplotlib, no QtCharts): simple lines with a soft fill, so the theme palette and text size apply directly.  
 * Runs on Linux (built for Guix on X11, the Qt `xcb` platform; any window manager, e.g. i3), macOS and Windows, with the same window, Fusion style and palettes on each. Launch: `python3 -m budgetbuddy`. Nothing in the app is specific to one system except where its files live (§8) and the single-instance lock.  
-* **macOS and Windows:** Python 3.12 or newer and `pip install PySide6`. A GitHub Actions workflow (`.github/workflows/tests.yml`) runs lint, the type check and every test, window tests included (offscreen), on Linux, macOS and Windows on each push.  
+* **macOS and Windows:** Python 3.12 or newer and `pip install PySide6`. A GitHub Actions workflow (`.github/workflows/tests.yml`) runs lint, the type check and every test, window tests included (offscreen), on Linux and Windows on each push. macOS is not run there (GitHub rarely had a Mac machine free), so macOS is untested.  
 * **Guix:** `manifest.scm` lists `python`, `python-pyside-6` and `xvfb-run`; `start.scm` pulls the repo, builds that environment with `guix shell -m manifest.scm` and starts the app (§9).  
 * Tests use stdlib `unittest` (no pytest). Window tests use Qt's `QtTest` and run offscreen (`QT_QPA_PLATFORM=offscreen`) or on a real X server under `xvfb-run`; they are skipped when PySide6 is missing.
 
